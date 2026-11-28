@@ -967,9 +967,9 @@ func HandleExitUDPForward(stream net.Conn, targetIP string, targetPort uint16, s
 	}
 	defer udpConn.Close()
 
+	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
+	_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
 	if gamingMode {
-		_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
-		_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
 		transport.SetSocketQoS(udpConn)
 	}
 
