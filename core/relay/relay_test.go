@@ -17,6 +17,7 @@ import (
 	"github.com/archnets/node/core/relay/routing"
 	"github.com/archnets/node/core/relay/telemetry"
 	"github.com/archnets/node/core/relay/transport"
+	log "github.com/sirupsen/logrus"
 )
 
 func startMockTCPEchoServer(t *testing.T, port int) net.Listener {
@@ -2937,5 +2938,65 @@ func TestExitMaxConcurrentDials(t *testing.T) {
 	muxEng := &Engine{cfg: Config{Transport: "wsmux"}}
 	if got := muxEng.exitMaxConcurrentDials(); got != 8 {
 		t.Fatalf("expected wsmux maxConcurrentDials=8, got %d", got)
+	}
+	l3GreEng := &Engine{cfg: Config{Transport: "l3-6to4-gre"}}
+	if got := l3GreEng.exitMaxConcurrentDials(); got != 32 {
+		t.Fatalf("expected l3-6to4-gre maxConcurrentDials=32, got %d", got)
+	}
+}
+
+func TestSharedCarrierFallbackUserForwarder(t *testing.T) {
+	ctx := t.Context()
+	// Pick a free port for the shared carrier listener
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedPort := probeLn.Addr().(*net.TCPAddr).Port
+	_ = probeLn.Close()
+
+	err = RegisterSharedCarrier(ctx, "127.0.0.1", Config{
+		TunnelID:     970,
+		Transport:    "wsmux",
+		CarrierPort:  sharedPort,
+		ExitServerIP: "198.51.100.1",
+		Password:     "test-pass-1",
+		SNI:          "example.com",
+		Logger:       log.WithField("test", "fallback"),
+	}, func(c net.Conn) { _ = c.Close() }, nil)
+	if err != nil {
+		t.Fatalf("RegisterSharedCarrier: %v", err)
+	}
+	defer UnregisterSharedCarrier(970, sharedPort)
+
+	var gotPort atomic.Int32
+	var gotPayload atomic.Bool
+	ok := RegisterSharedFallbackUserForwarder(sharedPort, 971, 443, func(c net.Conn, tPort uint16) {
+		gotPort.Store(int32(tPort))
+		buf := make([]byte, 32)
+		n, _ := c.Read(buf)
+		if strings.Contains(string(buf[:n]), "USER_TLS_CLIENT") {
+			gotPayload.Store(true)
+		}
+		_ = c.Close()
+	})
+	if !ok {
+		t.Fatalf("expected RegisterSharedFallbackUserForwarder to succeed on port %d", sharedPort)
+	}
+	defer UnregisterSharedFallbackUserForwarder(sharedPort, 971)
+
+	cli, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", sharedPort))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	_, _ = cli.Write([]byte("USER_TLS_CLIENT_HELLO_PAYLOAD"))
+	_ = cli.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (gotPort.Load() == 0 || !gotPayload.Load()) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if gotPort.Load() != 443 || !gotPayload.Load() {
+		t.Fatalf("expected fallback forwarder to receive port=443 & payload, got port=%d payload=%v", gotPort.Load(), gotPayload.Load())
 	}
 }

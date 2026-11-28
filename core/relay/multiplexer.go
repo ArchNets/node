@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -183,19 +184,22 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 	// ─── Tier 1: L4 Fast Path (Instant Peer IP Match across multiple tunnels) ─
 	// In under 1 microsecond without reading any payload bytes:
 	for _, target := range d.targets {
-		if target.matchesPeerIP(peerIP) {
+		if target.Handler != nil && target.matchesPeerIP(peerIP) {
 			d.mu.RUnlock()
 			target.Handler(conn)
 			return
 		}
 	}
 
-	// Capture targets snapshot for Tier 2 inspection
+	// Capture deterministic sorted targets snapshot for Tier 2 inspection
 	snapshot := make([]*DemuxTarget, 0, len(d.targets))
 	for _, t := range d.targets {
 		snapshot = append(snapshot, t)
 	}
 	d.mu.RUnlock()
+	sort.Slice(snapshot, func(i, j int) bool {
+		return snapshot[i].TunnelID < snapshot[j].TunnelID
+	})
 
 	// ─── Tier 2: L7 Deep Inspection (For Dynamic / Floating IPs) ───────────
 	transport.TuneTCPConn(conn)
@@ -230,11 +234,11 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 			sid := transport.ExtractSessionIDFromClientHello(body)
 			if len(sid) == 32 {
 				for _, target := range snapshot {
-					isTLS := target.Transport == "reverse-reality" ||
+					isTLS := target.Handler != nil && (target.Transport == "reverse-reality" ||
 						target.Transport == "tls-reverse" ||
 						target.Transport == "wss-reverse" ||
 						target.Transport == "wssmux" ||
-						target.Transport == ""
+						target.Transport == "")
 					if isTLS {
 						effSNI := target.SNI
 						if target.Transport != "reverse-reality" && target.Transport != "" {
@@ -263,11 +267,11 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 			sni := transport.ExtractSNIFromClientHello(body)
 			if sni != "" {
 				for _, target := range snapshot {
-					isTLS := target.Transport == "reverse-reality" ||
+					isTLS := target.Handler != nil && (target.Transport == "reverse-reality" ||
 						target.Transport == "tls-reverse" ||
 						target.Transport == "wss-reverse" ||
 						target.Transport == "wssmux" ||
-						target.Transport == ""
+						target.Transport == "")
 					if isTLS && (strings.EqualFold(target.SNI, sni) || (target.Transport != "reverse-reality" && strings.EqualFold(transport.CleanCustomTLSSNI(target.SNI), sni))) {
 						_ = conn.SetDeadline(time.Time{})
 						pConn := transport.NewPrefixConn(conn, captured)
@@ -280,7 +284,7 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 			// 3. Token-based fallback demuxing for standalone Reality
 			token := body[6:38]
 			for _, target := range snapshot {
-				if target.Transport == "reverse-reality" || target.Transport == "" {
+				if target.Handler != nil && (target.Transport == "reverse-reality" || target.Transport == "") {
 					key, keyErr := transport.DeriveRealityKey(target.Password, target.SNI)
 					if keyErr == nil && transport.VerifyRealityToken(key, token, transport.RealityMagic) {
 						_ = conn.SetDeadline(time.Time{})
@@ -326,7 +330,7 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 
 		// 1. Check for Stealth carrier match
 		for _, target := range snapshot {
-			if target.Transport == "stealth" {
+			if target.Handler != nil && target.Transport == "stealth" {
 				if transport.VerifyStealthInitiator(target.Password, fullCaptured) {
 					_ = conn.SetDeadline(time.Time{})
 					pConn := transport.NewPrefixConn(conn, fullCaptured)
@@ -339,7 +343,7 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 		// 2. Check for Raw TCP / TCPMux / L3-TCP carrier token match
 		if len(fullCaptured) >= 32 {
 			for _, target := range snapshot {
-				if target.Transport == "tcp" || target.Transport == "tcpmux" || target.Transport == "l3-tcp" {
+				if target.Handler != nil && (target.Transport == "tcp" || target.Transport == "tcpmux" || target.Transport == "l3-tcp") {
 					if transport.VerifyTCPInitiator(target.Password, fullCaptured) {
 						_ = conn.SetDeadline(time.Time{})
 						pConn := transport.NewPrefixConn(conn, fullCaptured)
@@ -355,7 +359,7 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 			reqStr := string(fullCaptured)
 			if strings.Contains(reqStr, "Upgrade: websocket") || strings.Contains(reqStr, "X-Requested-With:") {
 				for _, target := range snapshot {
-					if target.Transport == "ws-reverse" || target.Transport == "wsmux" {
+					if target.Handler != nil && (target.Transport == "ws-reverse" || target.Transport == "wsmux") {
 						if transport.VerifyWSInitiator(target.Password, reqStr) {
 							_ = conn.SetDeadline(time.Time{})
 							pConn := transport.NewPrefixConn(conn, fullCaptured)
@@ -379,8 +383,15 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 	prefixConn := transport.NewPrefixConn(conn, captured)
 
 	// ─── Fallback: User Forwarder or Camouflage Deflection ─────────────────
+	// Prefer a tunnel registered on this carrier port first, then cross-tunnel fallback forwarders on the same port.
 	for _, target := range snapshot {
-		if target.TargetFwd > 0 && target.UserFwdFn != nil {
+		if target.Handler != nil && target.TargetFwd > 0 && target.UserFwdFn != nil {
+			target.UserFwdFn(prefixConn, uint16(target.TargetFwd))
+			return
+		}
+	}
+	for _, target := range snapshot {
+		if target.Handler == nil && target.TargetFwd > 0 && target.UserFwdFn != nil {
 			target.UserFwdFn(prefixConn, uint16(target.TargetFwd))
 			return
 		}
@@ -450,6 +461,48 @@ func RegisterSharedCarrier(ctx context.Context, listenIP string, cfg Config, han
 
 	demuxer.addTarget(target)
 	return nil
+}
+
+// RegisterSharedFallbackUserForwarder attaches a non-carrier TCP user forwarder to an existing
+// shared carrier listener (e.g. when another tunnel already holds port 443 for its carrier).
+func RegisterSharedFallbackUserForwarder(listenPort, tunnelID, targetPort int, userFwdFn func(net.Conn, uint16)) bool {
+	sharedMultiMu.Lock()
+	defer sharedMultiMu.Unlock()
+
+	demuxer, exists := sharedListeners[listenPort]
+	if !exists || userFwdFn == nil || targetPort <= 0 {
+		return false
+	}
+	// Negative key keeps fallback-only registrations distinct from carrier registrations for the same tunnelID
+	key := -tunnelID
+	if tunnelID <= 0 {
+		key = -1000000 - listenPort
+	}
+	demuxer.addTarget(&DemuxTarget{
+		TunnelID:  key,
+		TargetFwd: int64(targetPort),
+		UserFwdFn: userFwdFn,
+	})
+	return true
+}
+
+// UnregisterSharedFallbackUserForwarder detaches a fallback TCP user forwarder from a shared carrier listener.
+func UnregisterSharedFallbackUserForwarder(listenPort, tunnelID int) {
+	sharedMultiMu.Lock()
+	defer sharedMultiMu.Unlock()
+
+	demuxer, exists := sharedListeners[listenPort]
+	if !exists {
+		return
+	}
+	key := -tunnelID
+	if tunnelID <= 0 {
+		key = -1000000 - listenPort
+	}
+	if remaining := demuxer.removeTarget(key); remaining == 0 {
+		demuxer.close()
+		delete(sharedListeners, listenPort)
+	}
 }
 
 // UnregisterSharedCarrier removes a tunnel engine from a shared carrier port.

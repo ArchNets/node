@@ -120,6 +120,8 @@ type Engine struct {
 	acceptedMuxSess  sync.Map // *transport.MuxSession -> struct{}{}
 	acceptedQuicConn sync.Map // *quic.Conn -> struct{}{}
 	tcpForwarderMap  sync.Map // string (ip:port) -> net.Listener
+	sharedFallbackMu sync.Mutex
+	sharedFallbacks  map[int]string // listenPort -> listenKey
 	udpForwarderMap  sync.Map // string (ip:port) -> *udpForwarderEntry
 	l3TunDev         *transport.L3TUNDevice
 	l3RawConn        net.PacketConn
@@ -398,6 +400,12 @@ func (e *Engine) Close() error {
 	})
 
 	UnregisterSharedCarrier(e.cfg.TunnelID, e.cfg.CarrierPort)
+	e.sharedFallbackMu.Lock()
+	for port := range e.sharedFallbacks {
+		UnregisterSharedFallbackUserForwarder(port, e.cfg.TunnelID)
+	}
+	e.sharedFallbacks = nil
+	e.sharedFallbackMu.Unlock()
 
 	for i := 0; i < carrierShardCount; i++ {
 		e.quicShardMu[i].Lock()
@@ -532,7 +540,7 @@ func (e *Engine) startEntry() error {
 		}
 	}
 
-	isTCPCarrier := !e.isDirect() && !e.isQuicTransport() && !e.isPacketTransport()
+	isTCPCarrier := !e.isDirect() && !e.isQuicTransport() && !e.isPacketTransport() && !e.isL3DirectTUNMode()
 	for _, rule := range e.cfg.Forwarders {
 		pairs := routing.ExpandPortRange(rule)
 		proto := strings.ToLower(strings.TrimSpace(rule.Protocol))
@@ -1495,6 +1503,23 @@ func (e *Engine) startTCPForwarderListener(listenIP string, listenPort, targetPo
 	if listenIP == "" {
 		listenIP = "0.0.0.0"
 	}
+	mapKey := forwarderListenKey(listenIP, listenPort)
+	if (listenIP == "" || listenIP == "0.0.0.0") && RegisterSharedFallbackUserForwarder(listenPort, e.cfg.TunnelID, targetPort, func(c net.Conn, tPort uint16) {
+		go routing.HandleEntryTCPClient(c, tPort, e.claimTrackedReverseStream, e.Stats, e.findForwarderRuleFor(listenPort, tPort))
+	}) {
+		e.sharedFallbackMu.Lock()
+		if e.sharedFallbacks == nil {
+			e.sharedFallbacks = make(map[int]string)
+		}
+		e.sharedFallbacks[listenPort] = mapKey
+		e.sharedFallbackMu.Unlock()
+		e.logger.WithFields(log.Fields{
+			"listenPort": listenPort,
+			"targetPort": targetPort,
+		}).Info("[Relay] Attached TCP forwarder as fallback on existing shared carrier listener")
+		return nil
+	}
+
 	addr := net.JoinHostPort(listenIP, strconv.Itoa(listenPort))
 	ln, err := transport.ListenTCP(e.ctx, addr)
 	if err != nil {
@@ -1514,7 +1539,6 @@ func (e *Engine) startTCPForwarderListener(listenIP string, listenPort, targetPo
 		return conflictErr
 	}
 
-	mapKey := forwarderListenKey(listenIP, listenPort)
 	e.tcpForwarderMap.Store(mapKey, ln)
 
 	e.wg.Add(1)
@@ -1733,7 +1757,15 @@ func (e *Engine) UpdateForwarders(newRules []routing.ForwarderRule) error {
 	}
 	e.carrierFwd.Store(carrierSharedFwd)
 
-	// 1. Reconcile TCP listeners
+	// 1. Reconcile TCP listeners (including fallback registrations on shared carrier ports)
+	e.sharedFallbackMu.Lock()
+	for port, listenKey := range e.sharedFallbacks {
+		if _, exists := desiredTCP[listenKey]; !exists {
+			UnregisterSharedFallbackUserForwarder(port, e.cfg.TunnelID)
+			delete(e.sharedFallbacks, port)
+		}
+	}
+	e.sharedFallbackMu.Unlock()
 	e.tcpForwarderMap.Range(func(key, val any) bool {
 		listenKey, _ := key.(string)
 		ln := val.(net.Listener)
@@ -1745,7 +1777,11 @@ func (e *Engine) UpdateForwarders(newRules []routing.ForwarderRule) error {
 		return true
 	})
 	for listenKey, cfg := range desiredTCP {
-		if _, exists := e.tcpForwarderMap.Load(listenKey); !exists {
+		_, hasDirect := e.tcpForwarderMap.Load(listenKey)
+		e.sharedFallbackMu.Lock()
+		_, hasFallback := e.sharedFallbacks[cfg.listenPort]
+		e.sharedFallbackMu.Unlock()
+		if !hasDirect && !hasFallback {
 			e.logger.WithFields(log.Fields{"addr": listenKey, "targetPort": cfg.targetPort}).Info("[Relay] Binding new TCP forwarder listener")
 			_ = e.startTCPForwarderListener(cfg.listenIP, cfg.listenPort, cfg.targetPort)
 		}
@@ -1966,7 +2002,7 @@ func (e *Engine) exitPoolLoop() {
 }
 
 func (e *Engine) exitMaxConcurrentDials() int64 {
-	if e.isMuxTransport() || e.isQuicTransport() || e.isL3DirectTUNMode() {
+	if e.isMuxTransport() || e.isQuicTransport() {
 		return 8
 	}
 	return 32
