@@ -1940,17 +1940,17 @@ func (e *Engine) exitPoolLoop() {
 		needed := minHeld - current
 		if needed > 0 {
 			if e.cfg.TunnelID < 1000 {
-				if fails := failStreak.Load(); fails > 0 {
-					shift := fails - 1
+				if fails := failStreak.Load(); fails >= 3 {
+					shift := fails - 3
 					if shift > 3 {
 						shift = 3
 					}
-					backoff := (250 * time.Millisecond) << uint(shift) // 250ms..2s
+					backoff := (50 * time.Millisecond) << uint(shift) // 50ms..400ms after >=3 consecutive failures
 					if time.Since(time.Unix(0, lastFailUnixNano.Load())) < backoff {
 						needed = 0
 					}
 				}
-				const maxConcurrentDials = int64(6)
+				maxConcurrentDials := e.exitMaxConcurrentDials()
 				inFlight := dialingCount.Load()
 				if inFlight >= maxConcurrentDials {
 					needed = 0
@@ -1963,6 +1963,13 @@ func (e *Engine) exitPoolLoop() {
 			}
 		}
 	}
+}
+
+func (e *Engine) exitMaxConcurrentDials() int64 {
+	if e.isMuxTransport() || e.isQuicTransport() || e.isL3DirectTUNMode() {
+		return 8
+	}
+	return 32
 }
 
 func (e *Engine) dialCarrierStream() (net.Conn, error) {

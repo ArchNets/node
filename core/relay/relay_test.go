@@ -2928,3 +2928,14 @@ func TestTier2FragmentedWebSocketDemux(t *testing.T) {
 		t.Fatalf("expected fragmented WS request to route to tunnel 962, got1=%d got2=%d", got1.Load(), got2.Load())
 	}
 }
+
+func TestExitMaxConcurrentDials(t *testing.T) {
+	wsEng := &Engine{cfg: Config{Transport: "ws-reverse"}}
+	if got := wsEng.exitMaxConcurrentDials(); got != 32 {
+		t.Fatalf("expected ws-reverse maxConcurrentDials=32, got %d", got)
+	}
+	muxEng := &Engine{cfg: Config{Transport: "wsmux"}}
+	if got := muxEng.exitMaxConcurrentDials(); got != 8 {
+		t.Fatalf("expected wsmux maxConcurrentDials=8, got %d", got)
+	}
+}
