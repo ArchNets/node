@@ -67,6 +67,46 @@ type UDPSession struct {
 	gamingSeq  atomic.Uint32
 	rxDedup    udpSeqDeduplicator
 	gate       *FlowGate
+	upCh       chan []byte
+	closed     atomic.Bool
+	closeOnce  sync.Once
+}
+
+func (s *UDPSession) closeSession() {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.WriteMu.Lock()
+		if s.Stream != nil {
+			_ = s.Stream.Close()
+			s.Stream = nil
+		}
+		if s.StreamTwin != nil {
+			_ = s.StreamTwin.Close()
+			s.StreamTwin = nil
+		}
+		s.WriteMu.Unlock()
+		if s.upCh != nil {
+			close(s.upCh)
+		}
+	})
+}
+
+func (s *UDPSession) enqueueFrame(frame []byte) {
+	if s.closed.Load() || s.upCh == nil {
+		putUDPFrameBuffer(frame)
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			putUDPFrameBuffer(frame)
+		}
+	}()
+	select {
+	case s.upCh <- frame:
+	default:
+		// Drop overflow frame for this stalled session only — never block ReadFromUDP for other users
+		putUDPFrameBuffer(frame)
+	}
 }
 
 // udpSeqDeduplicator prevents duplicate packet delivery when twin streams receive the same packet.
@@ -325,9 +365,9 @@ func StartUDPListenerLoop(
 	gamingMode bool,
 	ruleOpt ...*ForwarderRule,
 ) {
+	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
+	_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
 	if gamingMode {
-		_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
-		_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
 		transport.SetSocketQoS(udpConn)
 	}
 	var rule *ForwarderRule
@@ -336,7 +376,8 @@ func StartUDPListenerLoop(
 	}
 	var sessionsMu sync.Mutex
 	sessions := make(map[string]*UDPSession)
-	inflight := make(map[string]struct{})
+	inflight := make(map[string][][]byte)
+	claimSem := make(chan struct{}, 64)
 	loopCtx, loopCancel := context.WithCancel(ctx)
 
 	idleTimeout := udpSessionIdleTimeout(gamingMode, targetPort)
@@ -349,40 +390,73 @@ func StartUDPListenerLoop(
 			case <-loopCtx.Done():
 				sessionsMu.Lock()
 				for k, s := range sessions {
-					s.WriteMu.Lock()
-					if s.Stream != nil {
-						_ = s.Stream.Close()
-					}
-					if s.StreamTwin != nil {
-						_ = s.StreamTwin.Close()
-					}
-					s.WriteMu.Unlock()
+					s.closeSession()
 					delete(sessions, k)
+				}
+				for k, q := range inflight {
+					for _, pkt := range q {
+						putUDPFrameBuffer(pkt)
+					}
+					delete(inflight, k)
 				}
 				sessionsMu.Unlock()
 				return
 			case <-ticker.C:
 				now := time.Now()
+				var expired []*UDPSession
 				sessionsMu.Lock()
 				for k, s := range sessions {
 					if now.Unix()-s.lastActive.Load() > int64(idleTimeout/time.Second) {
-						s.WriteMu.Lock()
-						if s.Stream != nil {
-							_ = s.Stream.Close()
-						}
-						if s.StreamTwin != nil {
-							_ = s.StreamTwin.Close()
-						}
-						s.WriteMu.Unlock()
+						expired = append(expired, s)
 						delete(sessions, k)
 					}
 				}
 				sessionsMu.Unlock()
+				for _, s := range expired {
+					s.closeSession()
+				}
 			}
 		}
 	}()
 
-	// Read loop
+	buildUDPFrame := func(sess *UDPSession, payload []byte) []byte {
+		n := len(payload)
+		if gamingMode {
+			seq := sess.gamingSeq.Add(1)
+			frame := getUDPFrameBuffer(2 + 4 + n)
+			binary.BigEndian.PutUint16(frame[0:2], uint16(4+n))
+			binary.BigEndian.PutUint32(frame[2:6], seq)
+			copy(frame[6:], payload)
+			return frame
+		}
+		frame := getUDPFrameBuffer(2 + n)
+		binary.BigEndian.PutUint16(frame[0:2], uint16(n))
+		copy(frame[2:], payload)
+		return frame
+	}
+
+	dispatchPacketToSession := func(key string, sess *UDPSession, raw []byte) {
+		n := len(raw)
+		if sess.gate != nil && rule != nil && rule.FlowMode == "download_only" {
+			allowed, closeS := sess.gate.CheckUDPReverse(n)
+			if !allowed {
+				if closeS {
+					sessionsMu.Lock()
+					if sessions[key] == sess {
+						delete(sessions, key)
+					}
+					sessionsMu.Unlock()
+					sess.closeSession()
+				}
+				return
+			}
+		}
+		sess.lastActive.Store(time.Now().Unix())
+		frame := buildUDPFrame(sess, raw)
+		sess.enqueueFrame(frame)
+	}
+
+	// Read loop — never blocks on claimStreamFn or Stream.Write so one stalled client cannot drop packets for other users
 	go func() {
 		defer loopCancel()
 		buf := make([]byte, 65536)
@@ -407,28 +481,63 @@ func StartUDPListenerLoop(
 			key := clientAddr.String()
 			sessionsMu.Lock()
 			sess, exists := sessions[key]
-			_, claiming := inflight[key]
-			if !exists && !claiming {
-				inflight[key] = struct{}{}
+			if exists {
+				sessionsMu.Unlock()
+				dispatchPacketToSession(key, sess, buf[:n])
+				continue
 			}
+
+			q, claiming := inflight[key]
+			if claiming {
+				if len(q) < 16 {
+					pktCopy := getUDPFrameBuffer(n)
+					copy(pktCopy, buf[:n])
+					inflight[key] = append(q, pktCopy)
+				}
+				sessionsMu.Unlock()
+				continue
+			}
+
+			pktCopy := getUDPFrameBuffer(n)
+			copy(pktCopy, buf[:n])
+			inflight[key] = [][]byte{pktCopy}
 			sessionsMu.Unlock()
 
-			if !exists {
-				if claiming {
-					// Another goroutine is already claiming a stream for this clientAddr; skip duplicate claim
-					continue
+			select {
+			case claimSem <- struct{}{}:
+			default:
+				// Too many simultaneous new UDP session claims; drop this one without stalling active users
+				sessionsMu.Lock()
+				for _, pkt := range inflight[key] {
+					putUDPFrameBuffer(pkt)
 				}
+				delete(inflight, key)
+				sessionsMu.Unlock()
+				continue
+			}
+
+			addrCopy := *clientAddr
+			go func(k string, cAddr net.UDPAddr) {
+				defer func() { <-claimSem }()
+
+				releaseInflight := func() {
+					sessionsMu.Lock()
+					for _, pkt := range inflight[k] {
+						putUDPFrameBuffer(pkt)
+					}
+					delete(inflight, k)
+					sessionsMu.Unlock()
+				}
+
 				stream, claimErr := claimStreamFn(3 * time.Second)
 				if claimErr != nil {
-					sessionsMu.Lock()
-					delete(inflight, key)
-					sessionsMu.Unlock()
+					releaseInflight()
 					log.WithFields(log.Fields{
 						"targetPort": targetPort,
-						"client":     clientAddr.String(),
+						"client":     k,
 						"err":        claimErr,
 					}).Warn("[Relay] Client UDP packet dropped: reverse pool is empty (waiting for Exit server to connect)")
-					continue
+					return
 				}
 				transport.TuneTCPConn(stream)
 				if gamingMode {
@@ -440,37 +549,33 @@ func StartUDPListenerLoop(
 					proto = RouteProtoUDPGaming
 				}
 				if err := WriteRoutingHeader(stream, proto, uint16(targetPort)); err != nil {
-					sessionsMu.Lock()
-					delete(inflight, key)
-					sessionsMu.Unlock()
+					releaseInflight()
 					_ = stream.Close()
-					continue
+					return
 				}
 				var sessKey [8]byte
 				if gamingMode {
 					_, _ = rand.Read(sessKey[:])
 					if _, err := stream.Write(sessKey[:]); err != nil {
-						sessionsMu.Lock()
-						delete(inflight, key)
-						sessionsMu.Unlock()
+						releaseInflight()
 						_ = stream.Close()
-						continue
+						return
 					}
 				}
 				_ = stream.SetWriteDeadline(time.Time{})
 
-				addrCopy := *clientAddr
 				var gate *FlowGate
 				if rule != nil && rule.FlowMode == "download_only" {
 					gate = NewFlowGate(*rule)
 					logGateActivationOnce(targetPort, rule.FlowMode)
 				}
-				sess = &UDPSession{
+				newSess := &UDPSession{
 					Stream:     stream,
 					ClientAddr: &addrCopy,
 					gate:       gate,
+					upCh:       make(chan []byte, 64),
 				}
-				sess.lastActive.Store(time.Now().Unix())
+				newSess.lastActive.Store(time.Now().Unix())
 
 				if gamingMode {
 					// Attempt to claim twin stream for multi-path anti-jitter replication
@@ -481,7 +586,7 @@ func StartUDPListenerLoop(
 						if err := WriteRoutingHeader(twin, RouteProtoUDPGaming, uint16(targetPort)); err == nil {
 							if _, kErr := twin.Write(sessKey[:]); kErr == nil {
 								_ = twin.SetWriteDeadline(time.Time{})
-								sess.StreamTwin = twin
+								newSess.StreamTwin = twin
 							} else {
 								_ = twin.Close()
 							}
@@ -491,13 +596,78 @@ func StartUDPListenerLoop(
 					}
 				}
 
-				primary := sess.Stream
-				twin := sess.StreamTwin
+				primary := newSess.Stream
+				twin := newSess.StreamTwin
 
 				sessionsMu.Lock()
-				delete(inflight, key)
-				sessions[key] = sess
+				queued := inflight[k]
+				delete(inflight, k)
+				sessions[k] = newSess
 				sessionsMu.Unlock()
+
+				for _, pkt := range queued {
+					dispatchPacketToSession(k, newSess, pkt)
+					putUDPFrameBuffer(pkt)
+				}
+
+				// Dedicated uplink writer goroutine for this session
+				go func(sk string, s *UDPSession) {
+					headerBytes := 2
+					if gamingMode {
+						headerBytes = 6
+					}
+					for frame := range s.upCh {
+						s.WriteMu.Lock()
+						s.lastActive.Store(time.Now().Unix())
+						writeTimeout := 2 * time.Second
+						wroteAny := false
+
+						if s.Stream != nil {
+							_ = s.Stream.SetWriteDeadline(time.Now().Add(writeTimeout))
+							if _, wErr := s.Stream.Write(frame); wErr != nil {
+								_ = s.Stream.Close()
+								s.Stream = nil
+							} else {
+								_ = s.Stream.SetWriteDeadline(time.Time{})
+								wroteAny = true
+							}
+						}
+
+						if s.StreamTwin != nil {
+							_ = s.StreamTwin.SetWriteDeadline(time.Now().Add(writeTimeout))
+							if _, twinErr := s.StreamTwin.Write(frame); twinErr != nil {
+								_ = s.StreamTwin.Close()
+								s.StreamTwin = nil
+							} else {
+								_ = s.StreamTwin.SetWriteDeadline(time.Time{})
+								wroteAny = true
+							}
+						}
+
+						if s.Stream == nil && s.StreamTwin != nil {
+							s.Stream = s.StreamTwin
+							s.StreamTwin = nil
+						}
+						allDead := s.Stream == nil && s.StreamTwin == nil
+						s.WriteMu.Unlock()
+
+						payloadLen := len(frame) - headerBytes
+						putUDPFrameBuffer(frame)
+
+						if wroteAny && payloadLen > 0 && stats != nil {
+							stats.AddUpload(int64(payloadLen))
+						}
+						if allDead {
+							sessionsMu.Lock()
+							if sessions[sk] == s {
+								delete(sessions, sk)
+							}
+							sessionsMu.Unlock()
+							s.closeSession()
+							return
+						}
+					}
+				}(k, newSess)
 
 				pumpStream := func(st net.Conn) {
 					if st == nil {
@@ -517,46 +687,39 @@ func StartUDPListenerLoop(
 						if _, err := io.ReadFull(st, frameBuf[:frameLen]); err != nil {
 							return
 						}
-						sess.lastActive.Store(time.Now().Unix())
+						newSess.lastActive.Store(time.Now().Unix())
 
 						payload := frameBuf[:frameLen]
 						if gamingMode && frameLen >= 4 {
 							seq := binary.BigEndian.Uint32(payload[:4])
-							if !sess.rxDedup.checkAndRecord(seq) {
+							if !newSess.rxDedup.checkAndRecord(seq) {
 								continue // Duplicate dropped; first arrival won!
 							}
 							payload = payload[4:]
 						}
 
-						if sess.gate != nil && rule.FlowMode == "download_only" {
-							sess.gate.AddAllowed(len(payload))
+						if newSess.gate != nil && rule != nil && rule.FlowMode == "download_only" {
+							newSess.gate.AddAllowed(len(payload))
 						}
 
-						if nw, err := udpConn.WriteToUDP(payload, sess.ClientAddr); err == nil && nw > 0 && stats != nil {
+						if nw, err := udpConn.WriteToUDP(payload, newSess.ClientAddr); err == nil && nw > 0 && stats != nil {
 							stats.AddDownload(int64(nw))
 						}
 					}
 				}
 
-				go func(k string, s *UDPSession, primaryConn, twinConn net.Conn) {
+				go func(sk string, s *UDPSession, primaryConn, twinConn net.Conn) {
 					if stats != nil {
 						stats.ActiveConnections.Add(1)
 						defer stats.ActiveConnections.Add(-1)
 					}
 					defer func() {
-						s.WriteMu.Lock()
-						if s.Stream != nil {
-							_ = s.Stream.Close()
-						}
-						if s.StreamTwin != nil {
-							_ = s.StreamTwin.Close()
-						}
-						s.WriteMu.Unlock()
 						sessionsMu.Lock()
-						if sessions[k] == s {
-							delete(sessions, k)
+						if sessions[sk] == s {
+							delete(sessions, sk)
 						}
 						sessionsMu.Unlock()
+						s.closeSession()
 					}()
 
 					var pumpWG sync.WaitGroup
@@ -573,89 +736,8 @@ func StartUDPListenerLoop(
 						_ = primaryConn.Close()
 					}
 					pumpWG.Wait()
-				}(key, sess, primary, twin)
-			}
-
-			var frame []byte
-			if gamingMode {
-				seq := sess.gamingSeq.Add(1)
-				frame = getUDPFrameBuffer(2 + 4 + n)
-				binary.BigEndian.PutUint16(frame[0:2], uint16(4+n))
-				binary.BigEndian.PutUint32(frame[2:6], seq)
-				copy(frame[6:], buf[:n])
-			} else {
-				frame = getUDPFrameBuffer(2 + n)
-				binary.BigEndian.PutUint16(frame[0:2], uint16(n))
-				copy(frame[2:], buf[:n])
-			}
-
-			if sess.gate != nil && rule.FlowMode == "download_only" {
-				allowed, closeS := sess.gate.CheckUDPReverse(n)
-				if !allowed {
-					if closeS {
-						sess.WriteMu.Lock()
-						if sess.Stream != nil {
-							_ = sess.Stream.Close()
-							sess.Stream = nil
-						}
-						if sess.StreamTwin != nil {
-							_ = sess.StreamTwin.Close()
-							sess.StreamTwin = nil
-						}
-						sess.WriteMu.Unlock()
-					}
-					putUDPFrameBuffer(frame)
-					continue
-				}
-			}
-
-			sess.WriteMu.Lock()
-			sess.lastActive.Store(time.Now().Unix())
-			writeTimeout := 2 * time.Second
-			var wErr error
-			wroteAny := false
-
-			if sess.Stream != nil {
-				_ = sess.Stream.SetWriteDeadline(time.Now().Add(writeTimeout))
-				_, wErr = sess.Stream.Write(frame)
-				_ = sess.Stream.SetWriteDeadline(time.Time{})
-				if wErr != nil {
-					_ = sess.Stream.Close()
-					sess.Stream = nil
-				} else {
-					wroteAny = true
-				}
-			}
-
-			if sess.StreamTwin != nil {
-				_ = sess.StreamTwin.SetWriteDeadline(time.Now().Add(writeTimeout))
-				_, twinErr := sess.StreamTwin.Write(frame)
-				_ = sess.StreamTwin.SetWriteDeadline(time.Time{})
-				if twinErr != nil {
-					_ = sess.StreamTwin.Close()
-					sess.StreamTwin = nil
-				} else {
-					wroteAny = true
-				}
-			}
-
-			if sess.Stream == nil && sess.StreamTwin != nil {
-				sess.Stream = sess.StreamTwin
-				sess.StreamTwin = nil
-			}
-			allDead := sess.Stream == nil && sess.StreamTwin == nil
-			sess.WriteMu.Unlock()
-			putUDPFrameBuffer(frame)
-
-			if allDead {
-				sessionsMu.Lock()
-				if sessions[key] == sess {
-					delete(sessions, key)
-				}
-				sessionsMu.Unlock()
-			} else if wroteAny && stats != nil {
-				stats.AddUpload(int64(n))
-			}
+				}(k, newSess, primary, twin)
+			}(key, addrCopy)
 		}
 	}()
 }
