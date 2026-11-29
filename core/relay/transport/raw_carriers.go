@@ -142,6 +142,7 @@ type icmpPacketConn struct {
 	net.PacketConn
 	isServer  bool
 	ident     uint16
+	peerPort  uint16
 	tag       [4]byte
 	seq       atomic.Uint32
 	peerIDSeq atomic.Uint32 // high 16 bits: last peer ident, low 16 bits: last peer seq
@@ -242,8 +243,12 @@ func (c *icmpPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			if peerIdent != c.ident {
 				continue
 			}
+			retPort := int(c.peerPort)
+			if retPort == 0 {
+				retPort = int(c.ident)
+			}
 			copied := copy(p, buf[8+xdiMetaLen:n])
-			return copied, &net.UDPAddr{IP: net.ParseIP(addr.String()), Port: int(c.ident)}, nil
+			return copied, &net.UDPAddr{IP: net.ParseIP(addr.String()), Port: retPort}, nil
 		}
 		peerSeq := uint32(binary.BigEndian.Uint16(buf[6:8]))
 		c.peerIDSeq.Store((uint32(peerIdent) << 16) | peerSeq)
@@ -582,6 +587,7 @@ func ListenXDICarrier(addr, password string, port int, settings ...KCPSettings) 
     PacketConn: rawConn,
     isServer:   true,
     ident:      ident,
+    peerPort:   ident,
     tag:        tag,
     rules:      [][]string{installXDIEchoGuard(tag), installXDIAcceptRule(tag, true)},
    }
@@ -612,6 +618,7 @@ func DialXDICarrier(ctx context.Context, addr, password string, port int, settin
     PacketConn: rawConn,
     isServer:   false,
     ident:      ident,
+    peerPort:   uint16(port & 0xFFFF),
     tag:        tag,
     rules:      [][]string{installXDIAcceptRule(tag, false)},
    }
