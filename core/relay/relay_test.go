@@ -3006,19 +3006,25 @@ func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
 		name      string
 		transport string
 		useStripe bool
+		enc       string
+		downTr    string
 	}{
 		{name: "scrap", transport: "scrap"},
 		{name: "sudoku", transport: "sudoku"},
 		{name: "rtmp", transport: "rtmp"},
+		{name: "rtmp_xor", transport: "rtmp", enc: "xor"},
+		{name: "rtmp_none", transport: "rtmp", enc: "none"},
 		{name: "rtmps", transport: "rtmps"},
 		{name: "enet", transport: "enet"},
-		{name: "rtmp_striped_4x", transport: "rtmp", useStripe: true},
+		{name: "rtmp_striped_4x_xor", transport: "rtmp", useStripe: true, enc: "xor"},
 		{name: "stealth_striped_4x", transport: "stealth", useStripe: true},
+		{name: "asymmetric_rtmp_xor_stripe_plus_stealth", transport: "rtmp", useStripe: true, enc: "xor", downTr: "stealth"},
+		{name: "asymmetric_rtmp_xor_stripe_plus_tls", transport: "rtmp", useStripe: true, enc: "xor", downTr: "tls-reverse"},
 	}
 	for _, tc := range cases {
 		tr := tc.transport
 		t.Run(tc.name, func(t *testing.T) {
-			// Pick 3 free ports: target echo service, entry forwarder, carrier port
+			// Pick free ports: target echo service, entry forwarder, carrier port (+ optional download port)
 			allocPort := func() int {
 				ln, err := net.Listen("tcp", "127.0.0.1:0")
 				if err != nil {
@@ -3031,6 +3037,10 @@ func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
 			echoPort := allocPort()
 			fwdPort := allocPort()
 			carrierPort := allocPort()
+			downPort := 0
+			if tc.downTr != "" {
+				downPort = allocPort()
+			}
 
 			echoLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", echoPort))
 			if err != nil {
@@ -3052,21 +3062,24 @@ func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
 
 			pw := "relay-" + tr + "-secret"
 			certMode := ""
-			if tr == "rtmps" {
+			if tr == "rtmps" || tc.downTr == "tls-reverse" {
 				certMode = "self"
 			}
 			entryEng := NewEngine(Config{
-				TunnelID:           980,
-				Role:               "entry",
-				Transport:          tr,
-				CarrierPort:        carrierPort,
-				ListenIP:           "127.0.0.1",
-				Password:           pw,
-				SNI:                "api.example.com",
-				CertMode:           certMode,
-				UseStripe:          tc.useStripe,
-				StripeConnections:  4,
-				MinHeldConnections: 2,
+				TunnelID:            980,
+				Role:                "entry",
+				Transport:           tr,
+				CarrierPort:         carrierPort,
+				ListenIP:            "127.0.0.1",
+				Password:            pw,
+				SNI:                 "api.example.com",
+				CertMode:            certMode,
+				UseStripe:           tc.useStripe,
+				StripeConnections:   4,
+				Encryption:          tc.enc,
+				DownloadTransport:   tc.downTr,
+				DownloadCarrierPort: downPort,
+				MinHeldConnections:  2,
 				Forwarders: []routing.ForwarderRule{
 					{Protocol: "tcp", ListenIP: "127.0.0.1", ListenPort: fwdPort, TargetIP: "127.0.0.1", TargetPort: echoPort},
 				},
@@ -3077,18 +3090,21 @@ func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
 			defer entryEng.Close()
 
 			exitEng := NewEngine(Config{
-				TunnelID:           980,
-				Role:               "exit",
-				Transport:          tr,
-				CarrierPort:        carrierPort,
-				ListenIP:           "127.0.0.1",
-				EntryServerIP:      "127.0.0.1",
-				TargetIP:           "127.0.0.1",
-				Password:           pw,
-				SNI:                "api.example.com",
-				UseStripe:          tc.useStripe,
-				StripeConnections:  4,
-				MinHeldConnections: 2,
+				TunnelID:            980,
+				Role:                "exit",
+				Transport:           tr,
+				CarrierPort:         carrierPort,
+				ListenIP:            "127.0.0.1",
+				EntryServerIP:       "127.0.0.1",
+				TargetIP:            "127.0.0.1",
+				Password:            pw,
+				SNI:                 "api.example.com",
+				UseStripe:           tc.useStripe,
+				StripeConnections:   4,
+				Encryption:          tc.enc,
+				DownloadTransport:   tc.downTr,
+				DownloadCarrierPort: downPort,
+				MinHeldConnections:  2,
 			})
 			if err := exitEng.Start(); err != nil {
 				t.Fatalf("exitEng.Start (%s): %v", tr, err)

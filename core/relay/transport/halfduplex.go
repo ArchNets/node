@@ -291,6 +291,12 @@ func (m *HalfDuplexMatcher) Close() {
 }
 
 func DialHalfDuplexPair(dialFn CarrierDialer) (*HalfDuplexConn, error) {
+	return DialAsymmetricHalfDuplexPair(dialFn, dialFn)
+}
+
+// DialAsymmetricHalfDuplexPair dials separate Upload and Download carrier paths (e.g. RTMP+Stripe
+// upload and Reality download) and pairs them by 128-bit PairID.
+func DialAsymmetricHalfDuplexPair(dialUpFn, dialDownFn CarrierDialer) (*HalfDuplexConn, error) {
 	var pairID [16]byte
 	if _, err := rand.Read(pairID[:]); err != nil {
 		return nil, fmt.Errorf("generate pair id: %w", err)
@@ -305,7 +311,7 @@ func DialHalfDuplexPair(dialFn CarrierDialer) (*HalfDuplexConn, error) {
 	downCh := make(chan dialRes, 1)
 
 	go func() {
-		c, err := dialFn()
+		c, err := dialUpFn()
 		if err != nil {
 			upCh <- dialRes{err: err}
 			return
@@ -324,7 +330,7 @@ func DialHalfDuplexPair(dialFn CarrierDialer) (*HalfDuplexConn, error) {
 	}()
 
 	go func() {
-		c, err := dialFn()
+		c, err := dialDownFn()
 		if err != nil {
 			downCh <- dialRes{err: err}
 			return

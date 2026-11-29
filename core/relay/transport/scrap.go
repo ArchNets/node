@@ -167,8 +167,8 @@ func scrapBadRequestPage() []byte {
 }
 
 // DialScrapCarrier dials TCP via dialCtx, sends an HTTP/1.1 chunked POST disguise header,
-// and completes the Noise NNpsk0 handshake inside the chunked body.
-func DialScrapCarrier(dialCtx CarrierDialer, host, password string) (net.Conn, error) {
+// and applies optional inner encryption ("stealth" default, "xor", or "none") inside the chunked body.
+func DialScrapCarrier(dialCtx CarrierDialer, host, password string, encMode ...string) (net.Conn, error) {
 	head, err := buildScrapRequestHead(password, host)
 	if err != nil {
 		return nil, err
@@ -188,7 +188,11 @@ func DialScrapCarrier(dialCtx CarrierDialer, host, password string) (net.Conn, e
 		r:         bufio.NewReaderSize(conn, 8192),
 		awaitHead: true,
 	}
-	w, err := HandshakeStealthClientConn(ch, password)
+	enc := ""
+	if len(encMode) > 0 {
+		enc = encMode[0]
+	}
+	w, err := HandshakeInnerStreamClient(ch, enc, password, true, true)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -197,9 +201,9 @@ func DialScrapCarrier(dialCtx CarrierDialer, host, password string) (net.Conn, e
 }
 
 // InspectScrapTraffic inspects an incoming connection on Entry for a valid Scrap HTTP/1.1 POST cookie.
-// Authenticated tunnels proceed with Noise NNpsk0 inside chunked HTTP bodies; unauthenticated scanners
+// Authenticated tunnels proceed with optional inner encryption inside chunked HTTP bodies; unauthenticated scanners
 // receive a deterministic nginx 404/400 decoy response (or are forwarded if hasUserForwarder is true).
-func InspectScrapTraffic(conn net.Conn, password string, hasUserForwarder bool) (InspectAction, net.Conn, error) {
+func InspectScrapTraffic(conn net.Conn, password string, hasUserForwarder bool, encMode ...string) (InspectAction, net.Conn, error) {
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 
 	var captured bytes.Buffer
@@ -251,7 +255,11 @@ func InspectScrapTraffic(conn net.Conn, password string, hasUserForwarder bool) 
 		Conn: conn,
 		r:    bufio.NewReaderSize(reader, 8192),
 	}
-	sConn, err := HandshakeStealthServerConn(ch, password)
+	enc := ""
+	if len(encMode) > 0 {
+		enc = encMode[0]
+	}
+	sConn, err := HandshakeInnerStreamServer(ch, enc, password, true, true)
 	if err != nil {
 		_ = conn.Close()
 		return ActionDPIProbe, nil, err

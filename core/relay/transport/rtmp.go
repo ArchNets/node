@@ -418,8 +418,8 @@ func VerifyRTMPInitiator(data []byte) bool {
 }
 
 // DialRTMPCarrier dials TCP (optionally wrapped in TLS 1.3 for RTMPS), completes the RTMP 1.0
-// handshake + publish setup, and authenticates with Noise NNpsk0 inside ww.data frames.
-func DialRTMPCarrier(dialCtx CarrierDialer, useTLS bool, sni, password string) (net.Conn, error) {
+// handshake + publish setup, and applies optional inner encryption ("stealth" default, "xor", or "none").
+func DialRTMPCarrier(dialCtx CarrierDialer, useTLS bool, sni, password string, encMode ...string) (net.Conn, error) {
 	conn, err := dialCtx()
 	if err != nil {
 		return nil, err
@@ -499,12 +499,16 @@ func DialRTMPCarrier(dialCtx CarrierDialer, useTLS bool, sni, password string) (
 		}
 	}
 
-	return HandshakeStealthClientConn(rc, password)
+	enc := ""
+	if len(encMode) > 0 {
+		enc = encMode[0]
+	}
+	return HandshakeInnerStreamClient(rc, enc, password, true, false)
 }
 
 // InspectRTMPTraffic accepts an incoming RTMP/RTMPS connection on Entry, verifies the RTMP 1.0
-// handshake + publish sequence, and authenticates the inner Noise NNpsk0 Stealth session.
-func InspectRTMPTraffic(rawConn net.Conn, tlsServerCfg *tls.Config, sni, password string, hasUserForwarder bool) (InspectAction, net.Conn, error) {
+// handshake + publish sequence, and authenticates the inner stream with optional encryption.
+func InspectRTMPTraffic(rawConn net.Conn, tlsServerCfg *tls.Config, sni, password string, hasUserForwarder bool, encMode ...string) (InspectAction, net.Conn, error) {
 	conn := rawConn
 	if tlsServerCfg != nil {
 		_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
@@ -599,7 +603,11 @@ func InspectRTMPTraffic(rawConn net.Conn, tlsServerCfg *tls.Config, sni, passwor
 		return ActionDPIProbe, nil, err
 	}
 
-	sConn, err := HandshakeStealthServerConn(rc, password)
+	enc := ""
+	if len(encMode) > 0 {
+		enc = encMode[0]
+	}
+	sConn, err := HandshakeInnerStreamServer(rc, enc, password, true, false)
 	if err != nil {
 		_ = conn.Close()
 		return ActionDPIProbe, nil, err

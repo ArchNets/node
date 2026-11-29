@@ -55,6 +55,9 @@ type RelayTunnelConfig struct {
 	FisherConnections  int      `json:"fisher_connections"`           // Default: 3
 	UseStripe          bool     `json:"use_stripe,omitempty"`         // Multi-flow ConnectionStripe modifier
 	StripeConnections  int      `json:"stripe_connections,omitempty"` // Parallel Stripe lanes (2-16, default 4)
+	Encryption          string   `json:"encryption,omitempty"`            // Inner payload encryption: "", "stealth", "xor", "none"
+	DownloadTransport   string   `json:"download_transport,omitempty"`    // Asymmetric HalfDuplex download transport (e.g. "reverse-reality")
+	DownloadCarrierPort int      `json:"download_carrier_port,omitempty"` // Asymmetric HalfDuplex download port (default: 443)
 	MinHeldConnections int      `json:"min_held_connections"`         // Default: 8
 	FloatingIPs        []string `json:"floating_ips,omitempty"`
 	EntryOverrideIP    string   `json:"entry_override_ip,omitempty"`

@@ -43,6 +43,9 @@ type Config struct {
 	FisherConnections  int    // Default: 3
 	UseStripe          bool   // Multi-flow ConnectionStripe modifier (stripes stream across N parallel connections)
 	StripeConnections  int    // Number of parallel Stripe lanes (2-16, default 4)
+	Encryption          string // Inner payload mode for stream carriers: "", "stealth", "xor", "none"
+	DownloadTransport   string // Optional asymmetric HalfDuplex download transport (e.g. "reverse-reality" paired with Upload "rtmp")
+	DownloadCarrierPort int    // Optional asymmetric HalfDuplex download carrier port (defaults to 443 when DownloadTransport is set)
 	MinHeldConnections int    // Default: 8
 	FloatingIPs        []string
 	EnableProbe        bool
@@ -125,6 +128,7 @@ type Engine struct {
 	tcpForwarderMap  sync.Map // string (ip:port) -> net.Listener
 	sharedFallbackMu sync.Mutex
 	sharedFallbacks  map[int]string // listenPort -> listenKey
+	sharedDownPort   int
 	udpForwarderMap  sync.Map // string (ip:port) -> *udpForwarderEntry
 	l3TunDev         *transport.L3TUNDevice
 	l3RawConn        net.PacketConn
@@ -404,6 +408,9 @@ func (e *Engine) Close() error {
 	})
 
 	UnregisterSharedCarrier(e.cfg.TunnelID, e.cfg.CarrierPort)
+	if e.sharedDownPort > 0 {
+		UnregisterSharedCarrier(e.cfg.TunnelID*1000+1, e.sharedDownPort)
+	}
 	e.sharedFallbackMu.Lock()
 	for port := range e.sharedFallbacks {
 		UnregisterSharedFallbackUserForwarder(port, e.cfg.TunnelID)
@@ -825,7 +832,8 @@ func (e *Engine) startCarrierListener(listenIP string) error {
 	}
 
 	spec := transport.GetTransportSpec(e.cfg.Transport)
-	if spec.NeedsTLSServerCfg {
+	downSpec := transport.GetTransportSpec(e.cfg.DownloadTransport)
+	if spec.NeedsTLSServerCfg || (e.hasAsymmetricSplit() && downSpec.NeedsTLSServerCfg) {
 		tlsCfg, err := transport.BuildRelayTLSConfig(e.cfg.SNI, e.cfg.CertMode, e.cfg.CertFile, e.cfg.KeyFile)
 		if err != nil {
 			return fmt.Errorf("build relay tls config: %w", err)
@@ -833,7 +841,7 @@ func (e *Engine) startCarrierListener(listenIP string) error {
 		e.tlsServerCfg = tlsCfg
 	}
 
-	if e.cfg.UseHalfDuplex && !e.cfg.UseStripe && !e.isQuicTransport() && !e.isMuxTransport() {
+	if (e.cfg.UseHalfDuplex && !e.cfg.UseStripe && !e.isQuicTransport() && !e.isMuxTransport()) || e.hasAsymmetricSplit() {
 		e.hdMatcher = transport.NewHalfDuplexMatcher()
 	}
 
@@ -941,7 +949,50 @@ func (e *Engine) startCarrierListener(listenIP string) error {
 		"transport":   e.cfg.Transport,
 	}).Info("[Relay] Shared Carrier port demultiplexer active")
 
+	if e.hasAsymmetricSplit() {
+		downPort := e.effectiveDownloadPort()
+		if downPort != e.cfg.CarrierPort {
+			downCfg := e.cfg
+			downCfg.TunnelID = e.cfg.TunnelID*1000 + 1
+			downCfg.Transport = e.cfg.DownloadTransport
+			downCfg.CarrierPort = downPort
+			if dErr := RegisterSharedCarrier(
+				e.ctx,
+				listenIP,
+				downCfg,
+				func(c net.Conn) {
+					e.handleIncomingCarrierForTransport(c, e.cfg.DownloadTransport, downPort, false)
+				},
+				nil,
+			); dErr != nil {
+				return fmt.Errorf("register asymmetric download carrier on %d: %w", downPort, dErr)
+			}
+			e.mu.Lock()
+			e.sharedDownPort = downPort
+			e.mu.Unlock()
+			e.logger.WithFields(log.Fields{
+				"downloadPort":      downPort,
+				"downloadTransport": e.cfg.DownloadTransport,
+			}).Info("[Relay] Asymmetric HalfDuplex download listener active")
+		}
+	}
+
 	return nil
+}
+
+func (e *Engine) hasAsymmetricSplit() bool {
+	return e.cfg.DownloadTransport != "" &&
+		!e.isPacketTransport() &&
+		!e.isQuicTransport() &&
+		!e.isL3DirectTUNMode() &&
+		(e.cfg.DownloadTransport != e.cfg.Transport || e.effectiveDownloadPort() != e.cfg.CarrierPort)
+}
+
+func (e *Engine) effectiveDownloadPort() int {
+	if e.cfg.DownloadCarrierPort > 0 {
+		return e.cfg.DownloadCarrierPort
+	}
+	return 443
 }
 
 func (e *Engine) quicAcceptLoop(ln *quic.Listener) {
@@ -1165,12 +1216,16 @@ func (e *Engine) entryAcceptLoop(ln net.Listener) {
 }
 
 func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
+	e.handleIncomingCarrierForTransport(rawConn, e.cfg.Transport, e.cfg.CarrierPort, true)
+}
+
+func (e *Engine) handleIncomingCarrierForTransport(rawConn net.Conn, tr string, listenPort int, allowUserFwd bool) {
 	isDirect := e.isDirect()
 	targetFwd := e.carrierFwd.Load()
-	hasUserFwd := targetFwd > 0 && !isDirect
+	hasUserFwd := allowUserFwd && targetFwd > 0 && !isDirect
 	var carrierConn net.Conn
 
-	switch e.cfg.Transport {
+	switch tr {
 	case "tls-reverse":
 		action, inspectedConn, err := transport.InspectTLSReverseTraffic(rawConn, e.tlsServerCfg, e.cfg.SNI, e.cfg.Password, hasUserFwd)
 		if err != nil || action != transport.ActionReverseCarrier {
@@ -1252,7 +1307,7 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 		carrierConn = inspectedConn
 
 	case "scrap":
-		action, inspectedConn, err := transport.InspectScrapTraffic(rawConn, e.cfg.Password, hasUserFwd)
+		action, inspectedConn, err := transport.InspectScrapTraffic(rawConn, e.cfg.Password, hasUserFwd, e.cfg.Encryption)
 		if err != nil || action != transport.ActionReverseCarrier {
 			if action == transport.ActionUserClient && inspectedConn != nil {
 				go routing.HandleEntryTCPClient(inspectedConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
@@ -1262,7 +1317,7 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 		carrierConn = inspectedConn
 
 	case "sudoku":
-		action, inspectedConn, err := transport.InspectSudokuTraffic(rawConn, e.cfg.Password, hasUserFwd)
+		action, inspectedConn, err := transport.InspectSudokuTraffic(rawConn, e.cfg.Password, hasUserFwd, e.cfg.Encryption)
 		if err != nil || action != transport.ActionReverseCarrier {
 			if action == transport.ActionUserClient && inspectedConn != nil {
 				go routing.HandleEntryTCPClient(inspectedConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
@@ -1272,7 +1327,7 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 		carrierConn = inspectedConn
 
 	case "rtmp":
-		action, inspectedConn, err := transport.InspectRTMPTraffic(rawConn, nil, e.cfg.SNI, e.cfg.Password, hasUserFwd)
+		action, inspectedConn, err := transport.InspectRTMPTraffic(rawConn, nil, e.cfg.SNI, e.cfg.Password, hasUserFwd, e.cfg.Encryption)
 		if err != nil || action != transport.ActionReverseCarrier {
 			if action == transport.ActionUserClient && inspectedConn != nil {
 				go routing.HandleEntryTCPClient(inspectedConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
@@ -1286,7 +1341,7 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 			_ = rawConn.Close()
 			return
 		}
-		action, inspectedConn, err := transport.InspectRTMPTraffic(rawConn, e.tlsServerCfg, e.cfg.SNI, e.cfg.Password, hasUserFwd)
+		action, inspectedConn, err := transport.InspectRTMPTraffic(rawConn, e.tlsServerCfg, e.cfg.SNI, e.cfg.Password, hasUserFwd, e.cfg.Encryption)
 		if err != nil || action != transport.ActionReverseCarrier {
 			if action == transport.ActionUserClient && inspectedConn != nil {
 				go routing.HandleEntryTCPClient(inspectedConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
@@ -1322,7 +1377,8 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 		}
 	}
 
-	if e.cfg.UseStripe && !e.isPacketTransport() && !e.isQuicTransport() && !e.isL3DirectTUNMode() {
+	isUploadLeg := !e.hasAsymmetricSplit() || listenPort == e.cfg.CarrierPort
+	if e.cfg.UseStripe && isUploadLeg && !e.isPacketTransport() && !e.isQuicTransport() && !e.isL3DirectTUNMode() {
 		if e.stripeAsm == nil {
 			e.mu.Lock()
 			if e.stripeAsm == nil {
@@ -1341,15 +1397,19 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 		carrierConn = sc
 	}
 
-	if e.isMuxTransport() {
+	if e.isMuxTransport() && !e.hasAsymmetricSplit() {
 		e.serveMuxSession(carrierConn)
 		return
 	}
 
 	var stream net.Conn
-	if e.cfg.UseHalfDuplex && !e.cfg.UseStripe && e.hdMatcher != nil {
+	if ((e.cfg.UseHalfDuplex && !e.cfg.UseStripe) || e.hasAsymmetricSplit()) && e.hdMatcher != nil {
 		hdConn, err := e.hdMatcher.AcceptHalf(carrierConn)
 		if err != nil || hdConn == nil {
+			return
+		}
+		if e.isMuxTransport() {
+			e.serveMuxSession(hdConn)
 			return
 		}
 		stream = hdConn
@@ -2111,6 +2171,14 @@ func (e *Engine) dialCarrierStream() (net.Conn, error) {
 	if e.isMuxTransport() {
 		return e.dialMuxCarrier()
 	}
+	if e.hasAsymmetricSplit() {
+		return transport.DialAsymmetricHalfDuplexPair(
+			e.dialSingleCarrier,
+			func() (net.Conn, error) {
+				return e.dialStreamTransport(e.cfg.DownloadTransport, e.effectiveDownloadPort(), false)
+			},
+		)
+	}
 	if e.cfg.UseHalfDuplex && !e.cfg.UseStripe {
 		return transport.DialHalfDuplexPair(e.dialSingleCarrier)
 	}
@@ -2127,7 +2195,18 @@ func (e *Engine) dialMuxCarrier() (net.Conn, error) {
 
 	muxSess := e.activeMuxShards[idx]
 	if muxSess == nil || muxSess.IsClosed() {
-		baseConn, err := e.dialSingleCarrier()
+		var baseConn net.Conn
+		var err error
+		if e.hasAsymmetricSplit() {
+			baseConn, err = transport.DialAsymmetricHalfDuplexPair(
+				e.dialSingleCarrier,
+				func() (net.Conn, error) {
+					return e.dialStreamTransport(e.cfg.DownloadTransport, e.effectiveDownloadPort(), false)
+				},
+			)
+		} else {
+			baseConn, err = e.dialSingleCarrier()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2246,10 +2325,19 @@ func (e *Engine) dialSingleCarrier() (net.Conn, error) {
 		}
 	}
 
+	return e.dialStreamTransport(e.cfg.Transport, e.cfg.CarrierPort, e.cfg.UseStripe && !e.isL3DirectTUNMode())
+}
+
+func (e *Engine) dialStreamTransport(tr string, port int, stripe bool) (net.Conn, error) {
+	candidates := e.targetDialIPs()
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no target server IP configured")
+	}
+
 	rawDial := func() (net.Conn, error) {
 		dialTCP := func(ctx context.Context, idx int) (net.Conn, error) {
 			ip := candidates[idx%len(candidates)]
-			addr := net.JoinHostPort(ip, strconv.Itoa(e.cfg.CarrierPort))
+			addr := net.JoinHostPort(ip, strconv.Itoa(port))
 			return transport.DialTCPContextWithLocal(ctx, e.cfg.DialSourceIP, addr, 7*time.Second)
 		}
 		if e.cfg.UseFisher && e.cfg.FisherConnections > 1 {
@@ -2260,7 +2348,7 @@ func (e *Engine) dialSingleCarrier() (net.Conn, error) {
 	}
 
 	dialBaseStream := func() (net.Conn, error) {
-		switch e.cfg.Transport {
+		switch tr {
 		case "tls-reverse":
 			return transport.DialTLSReverseCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
 		case "tcp", "tcpmux", "l3-tcp":
@@ -2268,13 +2356,13 @@ func (e *Engine) dialSingleCarrier() (net.Conn, error) {
 		case "stealth":
 			return transport.DialStealthCarrier(rawDial, e.cfg.Password)
 		case "scrap":
-			return transport.DialScrapCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
+			return transport.DialScrapCarrier(rawDial, e.cfg.SNI, e.cfg.Password, e.cfg.Encryption)
 		case "sudoku":
-			return transport.DialSudokuCarrier(rawDial, e.cfg.Password)
+			return transport.DialSudokuCarrier(rawDial, e.cfg.Password, e.cfg.Encryption)
 		case "rtmp":
-			return transport.DialRTMPCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password)
+			return transport.DialRTMPCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password, e.cfg.Encryption)
 		case "rtmps":
-			return transport.DialRTMPCarrier(rawDial, true, e.cfg.SNI, e.cfg.Password)
+			return transport.DialRTMPCarrier(rawDial, true, e.cfg.SNI, e.cfg.Password, e.cfg.Encryption)
 		case "ws-reverse", "wsmux":
 			return transport.DialWSCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password, e.cfg.WSPath)
 		case "wss-reverse", "wssmux":
@@ -2284,7 +2372,7 @@ func (e *Engine) dialSingleCarrier() (net.Conn, error) {
 		}
 	}
 
-	if e.cfg.UseStripe && !e.isL3DirectTUNMode() {
+	if stripe {
 		return transport.DialStripeCarrier(dialBaseStream, e.cfg.StripeConnections)
 	}
 	return dialBaseStream()

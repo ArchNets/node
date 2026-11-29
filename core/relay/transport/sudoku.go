@@ -250,7 +250,7 @@ func (s *sudokuConn) CloseWrite() error {
 }
 
 // VerifySudokuInitiator decodes initial printable-ASCII wire bytes and checks whether
-// they carry a valid Stealth NNpsk0 handshake header for password.
+// they carry a valid Stealth NNpsk0 or HMAC token handshake header for password.
 func VerifySudokuInitiator(password string, data []byte) bool {
 	if len(data) < 20 {
 		return false
@@ -260,24 +260,37 @@ func VerifySudokuInitiator(password string, data []byte) bool {
 	if err != nil || len(decoded) < 14 {
 		return false
 	}
-	return VerifyStealthInitiator(password, decoded)
+	return VerifyStealthInitiator(password, decoded) || VerifyTCPInitiator(password, decoded)
 }
 
 // DialSudokuCarrier dials TCP via dialCtx, wraps the connection in the printable ASCII Sudoku
-// appearance layer, and completes the Noise NNpsk0 handshake inside it.
-func DialSudokuCarrier(dialCtx CarrierDialer, password string) (net.Conn, error) {
+// appearance layer, and applies optional inner encryption ("stealth" default, "xor", or "none").
+func DialSudokuCarrier(dialCtx CarrierDialer, password string, encMode ...string) (net.Conn, error) {
 	conn, err := dialCtx()
 	if err != nil {
 		return nil, err
 	}
 	TuneTCPConn(conn)
-	return HandshakeStealthClientConn(newSudokuConn(conn), password)
+	enc := ""
+	if len(encMode) > 0 {
+		enc = encMode[0]
+	}
+	return HandshakeInnerStreamClient(newSudokuConn(conn), enc, password, true, false)
 }
 
-// InspectSudokuTraffic inspects an incoming connection on Entry for a Sudoku-masked Stealth handshake.
-func InspectSudokuTraffic(conn net.Conn, password string, hasUserForwarder bool) (InspectAction, net.Conn, error) {
+// InspectSudokuTraffic inspects an incoming connection on Entry for a Sudoku-masked handshake.
+func InspectSudokuTraffic(conn net.Conn, password string, hasUserForwarder bool, encMode ...string) (InspectAction, net.Conn, error) {
+	enc := ""
+	if len(encMode) > 0 {
+		enc = encMode[0]
+	}
 	if !hasUserForwarder {
-		return InspectStealthTraffic(newSudokuConn(conn), password, false)
+		sConn, err := HandshakeInnerStreamServer(newSudokuConn(conn), enc, password, true, false)
+		if err != nil {
+			_ = conn.Close()
+			return ActionDPIProbe, nil, err
+		}
+		return ActionReverseCarrier, sConn, nil
 	}
 	// When sharing a port with a user forwarder, peek up to 256 bytes cleanly first so non-Sudoku bytes
 	// are preserved intact for user forwarding rather than failing inside sudokuDecoder.
@@ -290,5 +303,10 @@ func InspectSudokuTraffic(conn net.Conn, password string, hasUserForwarder bool)
 	if !VerifySudokuInitiator(password, buf[:n]) {
 		return ActionUserClient, NewPrefixConn(conn, buf[:n]), nil
 	}
-	return InspectStealthTraffic(newSudokuConn(NewPrefixConn(conn, buf[:n])), password, false)
+	sConn, err := HandshakeInnerStreamServer(newSudokuConn(NewPrefixConn(conn, buf[:n])), enc, password, true, false)
+	if err != nil {
+		_ = conn.Close()
+		return ActionDPIProbe, nil, err
+	}
+	return ActionReverseCarrier, sConn, nil
 }

@@ -38,9 +38,12 @@ var (
 	testFwdBurst    int
 	testFwdStrict   bool
 	testFwdStall    int
-	testPeer2       string
-	testStripe      bool
-	testStripeConns int
+	testPeer2        string
+	testStripe       bool
+	testStripeConns  int
+	testEncryption   string
+	testDownTrans    string
+	testDownPort     int
 )
 
 var testTransportCmd = &cobra.Command{
@@ -81,6 +84,9 @@ func init() {
 	testTransportCmd.Flags().BoolVar(&testFisher, "fisher", false, "Enable ConnectionFisher race dialer")
 	testTransportCmd.Flags().BoolVar(&testStripe, "stripe", false, "Enable ConnectionStripe multi-flow aggregator")
 	testTransportCmd.Flags().IntVar(&testStripeConns, "stripe-conns", 4, "Number of parallel ConnectionStripe lanes (2-16)")
+	testTransportCmd.Flags().StringVar(&testEncryption, "encryption", "", "Inner encryption mode: stealth, xor, or none")
+	testTransportCmd.Flags().StringVar(&testDownTrans, "download-transport", "", "Asymmetric HalfDuplex download transport (e.g. reverse-reality)")
+	testTransportCmd.Flags().IntVar(&testDownPort, "download-port", 443, "Asymmetric HalfDuplex download carrier port")
 	testTransportCmd.Flags().StringVar(&testDirection, "direction", "reverse", "Direction: reverse (exit dials entry) or direct (entry dials exit)")
 	testTransportCmd.Flags().BoolVar(&testDebug, "debug", true, "Enable verbose debug logs")
 	testTransportCmd.Flags().BoolVar(&testProbe, "probe", true, "Run continuous speed probes once connected (entry role)")
@@ -214,9 +220,12 @@ func runTestTransport() {
 		UseHalfDuplex:      testHalfDuplex,
 		UseFisher:          testFisher,
 		FisherConnections:  2,
-		UseStripe:          testStripe,
-		StripeConnections:  testStripeConns,
-		MinHeldConnections: 4,
+		UseStripe:           testStripe,
+		StripeConnections:   testStripeConns,
+		Encryption:          testEncryption,
+		DownloadTransport:   testDownTrans,
+		DownloadCarrierPort: testDownPort,
+		MinHeldConnections:  4,
 		CertMode:           certMode,
 		Forwarders:         forwarders,
 		Logger:             log.WithField("transport", testTransport),
