@@ -562,6 +562,7 @@ func (c *TunnelController) runTunnelBenchmarkSweep(ctx context.Context, t panel.
 	sandboxPort := SandboxCarrierPort
 	customTestPort := 0
 	if cmd != nil && cmd.TcpTestPort > 1024 && cmd.TcpTestPort != 49999 {
+		sandboxPort = cmd.TcpTestPort
 		customTestPort = cmd.TcpTestPort
 	}
 
@@ -671,7 +672,7 @@ func (c *TunnelController) runTunnelBenchmarkSweep(ctx context.Context, t panel.
 
 		candPort := sandboxPort + cand.Index
 		if customTestPort > 0 {
-			candPort = customTestPort
+			candPort = sandboxPort + 1
 		}
 		item := c.evaluateCandidate(ctx, t, cand, candPort, password, waitTimeout, requestExitCandidate)
 		if item != nil {
@@ -779,24 +780,21 @@ func (c *TunnelController) evaluateCandidate(
 	// ─── Fast-path for Active Config / Current scan mode ───────────────────
 	// If benchmarking the currently running tunnel configuration, probe the
 	// live, already-warm relay engine directly. This gives instant, authentic
-	// speed test results without creating conflicting sandbox listeners on port 58444
+	// speed test results without creating conflicting sandbox listeners on high ports
 	// (critical for raw IP / ICMP transports where raw sockets intercept host packets).
 	var sample *telemetry.BandwidthSample
 	var sandboxEngine *relay.Engine
-	if strings.Contains(cand.MethodLabel, "(Active Config)") && c.relayDriver != nil {
+	isCurrentOrActive := strings.Contains(cand.MethodLabel, "(Active Config)") ||
+		(t.RelayConfig != nil && cand.Transport == t.RelayConfig.Transport && (cand.Direction == "" || cand.Direction == t.RelayConfig.Direction))
+
+	if isCurrentOrActive && c.relayDriver != nil {
 		if liveEng := c.relayDriver.GetEngine(t.Id); liveEng != nil && liveEng.IsAlive() {
 			c.logger.WithFields(log.Fields{
 				"tunnel_id": t.Id,
 				"transport": cand.Transport,
 			}).Info("[Benchmark] Probing live active relay engine directly")
 
-			waitWarm := time.Now().Add(4 * time.Second)
-			for time.Now().Before(waitWarm) && liveEng.Stats.PoolIdleConnections.Load() == 0 {
-				time.Sleep(100 * time.Millisecond)
-			}
-			if liveEng.Stats.PoolIdleConnections.Load() > 0 {
-				sample, _ = telemetry.RunBandwidthProbe(liveEng.ClaimReverseStream, liveEng.Stats, 2500*time.Millisecond)
-			}
+			sample, _ = telemetry.RunBandwidthProbe(liveEng.ClaimReverseStream, liveEng.Stats, 2500*time.Millisecond)
 			if sample != nil {
 				goto computeResult
 			}
@@ -1009,6 +1007,7 @@ func (c *TunnelController) handleExitScanCommand(t panel.TunnelInfo) {
 		sandboxPort := SandboxCarrierPort
 		customTestPort := 0
 		if cmd.TcpTestPort > 1024 && cmd.TcpTestPort != 49999 {
+			sandboxPort = cmd.TcpTestPort
 			customTestPort = cmd.TcpTestPort
 		}
 
@@ -1063,7 +1062,7 @@ func (c *TunnelController) handleExitScanCommand(t panel.TunnelInfo) {
 
 			candPort := sandboxPort + cand.Index
 			if customTestPort > 0 {
-				candPort = customTestPort
+				candPort = sandboxPort + 1
 			}
 
 			eng := relay.NewEngine(relay.Config{

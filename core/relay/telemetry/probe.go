@@ -281,18 +281,33 @@ func RunBandwidthProbe(claimStreamFn func(timeout time.Duration) (net.Conn, erro
 
 	rttMs, jitterMs, packetLoss := measurePingSeries(claimStreamFn, 5)
 
+	var downloadBps int64
 	uploadBps, err := measureUploadBurst(claimStreamFn, stats, duration, durSec)
 	if err != nil {
-		return nil, fmt.Errorf("upload probe failed: %w", err)
+		time.Sleep(300 * time.Millisecond)
+		uploadBps, err = measureUploadBurst(claimStreamFn, stats, duration, durSec)
+		if err != nil && stats != nil {
+			liveUp := stats.CurrentUploadBps.Load()
+			liveDown := stats.CurrentDownloadBps.Load()
+			if liveUp > 0 || liveDown > 0 {
+				uploadBps = liveUp
+				downloadBps = liveDown
+				err = nil
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("upload probe failed: %w", err)
+		}
 	}
 
 	time.Sleep(500 * time.Millisecond) // Allow reverse pool replenishment between probe bursts
 
-	var downloadBps int64
-	downloadBps, err = measureDownloadBurst(claimStreamFn, stats, duration, durSec)
-	if err != nil {
-		// If download probe timed out on a heavily loaded pool, fall back to upload rate rather than failing the entire sample
-		downloadBps = uploadBps
+	if downloadBps == 0 {
+		downloadBps, err = measureDownloadBurst(claimStreamFn, stats, duration, durSec)
+		if err != nil {
+			// If download probe timed out on a heavily loaded pool, fall back to upload rate rather than failing the entire sample
+			downloadBps = uploadBps
+		}
 	}
 
 	bestMTU := DiscoverOptimalPathMTU(claimStreamFn)

@@ -822,8 +822,14 @@ resolve_version() {
         echo "v${version#v}"
         return 0
     fi
-    curl -fsSL --max-time 30 "https://api.github.com/repos/${REPO}/releases/latest" |
-        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p'
+    local ver
+    ver=$(curl -fsSL --connect-timeout 8 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null |
+        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+    if [[ -z "$ver" ]]; then
+        ver=$(curl -fsSL --connect-timeout 8 "https://ghfast.top/https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null |
+            sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+    fi
+    echo "$ver"
 }
 
 download_release() {
@@ -831,10 +837,63 @@ download_release() {
     local dest="${2:-${INSTALL_DIR}/archnets-node-linux.zip}"
     local url="https://github.com/${REPO}/releases/download/${version}/archnets-node-linux-${ARCH}.zip"
 
-    info "Downloading ${url}"
-    if ! curl -fL --retry 3 --connect-timeout 15 --progress-bar -o "$dest" "$url" || [[ ! -s "$dest" ]]; then
-        die "Failed to download archnets ${version}. Ensure the version exists and your server can access GitHub."
+    # 1. Offline drop-in check in /tmp or /root
+    for local_file in "/tmp/archnets-node-linux-${ARCH}.zip" "/tmp/archnets-node-linux.zip" "/root/archnets-node-linux-${ARCH}.zip" "/root/archnets-node-linux.zip"; do
+        if [[ -s "$local_file" && $(stat -c%s "$local_file" 2>/dev/null || echo 0) -gt 1000000 ]]; then
+            info "Found local release archive at ${local_file}, using it..."
+            cp -f "$local_file" "$dest"
+            return 0
+        fi
+    done
+
+    # 2. Panel-hosted API / CDN check (if --api-host was provided)
+    if [[ -n "$API_HOST_ARG" ]]; then
+        local panel_asset="${API_HOST_ARG%/}/static/releases/${version}/archnets-node-linux-${ARCH}.zip"
+        if curl -fL --retry 1 --connect-timeout 4 -sI "$panel_asset" >/dev/null 2>&1; then
+            info "Downloading release archive from panel asset mirror: ${panel_asset}"
+            if curl -fL --retry 2 --connect-timeout 10 --progress-bar -o "$dest" "$panel_asset" && [[ -s "$dest" && $(stat -c%s "$dest" 2>/dev/null || echo 0) -gt 1000000 ]]; then
+                ok "Downloaded release archive from panel asset mirror"
+                return 0
+            fi
+            rm -f "$dest"
+        fi
     fi
+
+    # 3. Direct GitHub download
+    info "Downloading ${url}"
+    if curl -fL --retry 1 --connect-timeout 8 --progress-bar -o "$dest" "$url" 2>/dev/null && [[ -s "$dest" && $(stat -c%s "$dest" 2>/dev/null || echo 0) -gt 1000000 ]]; then
+        return 0
+    fi
+    rm -f "$dest"
+
+    # 4. Clean Fastly Anycast IP resolution (Bypasses Iranian ISP Fastly DNS blackhole)
+    info "Direct download stalled; retrying with clean CDN IP (185.199.109.133)..."
+    if curl -fL --retry 1 --connect-timeout 8 \
+        --resolve release-assets.githubusercontent.com:443:185.199.109.133 \
+        --resolve objects.githubusercontent.com:443:185.199.109.133 \
+        --resolve raw.githubusercontent.com:443:185.199.109.133 \
+        --progress-bar -o "$dest" "$url" 2>/dev/null && [[ -s "$dest" && $(stat -c%s "$dest" 2>/dev/null || echo 0) -gt 1000000 ]]; then
+        ok "Downloaded release archive via clean CDN IP"
+        return 0
+    fi
+    rm -f "$dest"
+
+    # 5. Fast GitHub acceleration mirrors
+    local mirrors=(
+        "https://ghfast.top/"
+        "https://ghproxy.net/"
+        "https://mirror.ghproxy.com/"
+    )
+    for m in "${mirrors[@]}"; do
+        info "Retrying download through mirror: ${m}..."
+        if curl -fL --retry 1 --connect-timeout 12 --progress-bar -o "$dest" "${m}${url}" 2>/dev/null && [[ -s "$dest" && $(stat -c%s "$dest" 2>/dev/null || echo 0) -gt 1000000 ]]; then
+            ok "Downloaded release archive via mirror ${m}"
+            return 0
+        fi
+        rm -f "$dest"
+    done
+
+    die "Failed to download archnets ${version}. Ensure the version exists or drop archnets-node-linux-64.zip into /tmp/."
 }
 
 print_usage_summary() {
