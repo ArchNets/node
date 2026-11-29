@@ -3,6 +3,7 @@ package node
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/archnets/node/api/panel"
 	"github.com/archnets/node/conf"
 	relay "github.com/archnets/node/core/relay"
+	"github.com/archnets/node/core/relay/protocol"
 	"github.com/archnets/node/core/relay/telemetry"
 	"github.com/archnets/node/core/relay/transport"
 	log "github.com/sirupsen/logrus"
@@ -405,4 +407,131 @@ func TestTunnelControllerCachedConfigFallbackAndTasks(t *testing.T) {
 		t.Fatal("expected startTasks to initialize periodic tasks")
 	}
 	_ = tc.Close()
+}
+
+func TestInTunnelBenchmarkCoord(t *testing.T) {
+	tunnelPort := 42200
+	candPort := 42201
+
+	exitDrv := NewRelayDriver(log.WithField("tag", "exit-coord-test"))
+	exitTC := &TunnelController{
+		tag:         "exit-coord-test",
+		logger:      log.NewEntry(log.New()),
+		relayDriver: exitDrv,
+	}
+	exitDrv.SetBenchmarkCoordHandler(exitTC.handleInTunnelBenchmarkCoord)
+
+	tunInfo := panel.TunnelInfo{
+		Id:       777,
+		Role:     "exit",
+		RemoteIP: "127.0.0.1",
+		Method:   "tcp",
+		RelayConfig: &panel.RelayTunnelConfig{
+			Transport: "tcp",
+			Direction: "reverse",
+			Password:  "in-tunnel-coord-secret",
+		},
+	}
+
+	entryEng := relay.NewEngine(relay.Config{
+		TunnelID:           tunInfo.Id,
+		Role:               "entry",
+		Transport:          "tcp",
+		CarrierPort:        tunnelPort,
+		ListenIP:           "127.0.0.1",
+		Password:           tunInfo.RelayConfig.Password,
+		MinHeldConnections: 2,
+	})
+	if err := entryEng.Start(); err != nil {
+		t.Fatalf("failed to start entry engine: %v", err)
+	}
+	defer entryEng.Close()
+
+	exitDrv.mu.Lock()
+	exitDrv.tunnelInfos[tunInfo.Id] = tunInfo
+	exitDrv.mu.Unlock()
+
+	exitEng := relay.NewEngine(relay.Config{
+		TunnelID:           tunInfo.Id,
+		Role:               "exit",
+		Transport:          "tcp",
+		CarrierPort:        tunnelPort,
+		ListenIP:           "127.0.0.1",
+		EntryServerIP:      "127.0.0.1",
+		TargetIP:           "127.0.0.1",
+		Password:           tunInfo.RelayConfig.Password,
+		MinHeldConnections: 2,
+		OnBenchmarkCoord:   exitDrv.handleBenchmarkCoord,
+	})
+	if err := exitEng.Start(); err != nil {
+		t.Fatalf("failed to start exit engine: %v", err)
+	}
+	defer exitEng.Close()
+
+	// Wait for warm reverse stream in pool
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && entryEng.Stats.PoolIdleConnections.Load() == 0 {
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	s, err := entryEng.ClaimReverseStream(3 * time.Second)
+	if err != nil {
+		t.Fatalf("failed to claim reverse stream: %v", err)
+	}
+	defer s.Close()
+
+	initPayload, _ := json.Marshal(inTunnelCoordInit{
+		ScanCommand: &panel.ScanCommand{ScanMode: "current"},
+		BasePort:    candPort,
+		SinglePort:  true,
+	})
+	if err := protocol.WriteRoutingHeader(s, protocol.RouteProtoProbe, 0); err != nil {
+		t.Fatalf("write routing header: %v", err)
+	}
+	if _, err := fmt.Fprintf(s, "COORD000%s\n", initPayload); err != nil {
+		t.Fatalf("write COORD000 init: %v", err)
+	}
+
+	reader := bufio.NewReader(s)
+	_ = s.SetReadDeadline(time.Now().Add(3 * time.Second))
+	ack, err := reader.ReadString('\n')
+	if err != nil || strings.TrimSpace(ack) != "COORD_OK" {
+		t.Fatalf("expected COORD_OK, got %q (err=%v)", ack, err)
+	}
+
+	if _, err := fmt.Fprintf(s, "START 1\n"); err != nil {
+		t.Fatalf("write START 1: %v", err)
+	}
+	ready, err := reader.ReadString('\n')
+	if err != nil || strings.TrimSpace(ready) != "READY 1" {
+		t.Fatalf("expected READY 1, got %q (err=%v)", ready, err)
+	}
+
+	// Verify Exit sandbox candidate engine started for Tunnel 777 on candPort (42201)
+	exitSandboxMu.Lock()
+	st := exitSandboxes[tunInfo.Id]
+	exitSandboxMu.Unlock()
+	if st == nil {
+		t.Fatal("expected exitSandbox entry to exist after START 1")
+	}
+	st.mu.Lock()
+	engCount := len(st.engines)
+	var engPort int
+	if engCount > 0 && st.engines[0] != nil {
+		engPort = st.engines[0].Config().CarrierPort
+	}
+	st.mu.Unlock()
+	if engCount != 1 || engPort != candPort {
+		t.Fatalf("expected 1 exit candidate engine on port %d, got count=%d port=%d", candPort, engCount, engPort)
+	}
+
+	_, _ = fmt.Fprintf(s, "STOP\n")
+	time.Sleep(150 * time.Millisecond)
+
+	exitSandboxMu.Lock()
+	_, stillExists := exitSandboxes[tunInfo.Id]
+	exitSandboxMu.Unlock()
+	if stillExists {
+		t.Fatal("expected exitSandbox to clean up after STOP")
+	}
 }

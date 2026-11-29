@@ -116,6 +116,7 @@ func NewTunnelController(apiClient *panel.ClientV2, serverId int, nodeConfig *co
 	relayDrv.SetOnPoolActive(func(_ int) {
 		tc.triggerImmediateStatusReport()
 	})
+	relayDrv.SetBenchmarkCoordHandler(tc.handleInTunnelBenchmarkCoord)
 	return tc
 }
 

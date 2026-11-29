@@ -3,6 +3,7 @@ package node
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net"
@@ -16,10 +17,17 @@ import (
 
 	"github.com/archnets/node/api/panel"
 	"github.com/archnets/node/core/relay"
+	"github.com/archnets/node/core/relay/protocol"
 	"github.com/archnets/node/core/relay/telemetry"
 	"github.com/archnets/node/core/relay/transport"
 	log "github.com/sirupsen/logrus"
 )
+
+type inTunnelCoordInit struct {
+	ScanCommand *panel.ScanCommand `json:"scan_command"`
+	BasePort    int                `json:"base_port"`
+	SinglePort  bool               `json:"single_port"`
+}
 
 const (
 	SandboxCarrierPort = 58443
@@ -576,48 +584,82 @@ func (c *TunnelController) runTunnelBenchmarkSweep(ctx context.Context, t panel.
 
 	results := make([]panel.ScanResultItem, 0, total)
 	exitCheckedIn := false
+	inTunnelCoord := false
 
-	// Start 1-by-1 Lockstep Benchmark Coordinator on sandboxPort (e.g. 58443)
-	// so Exit starts and stops each candidate sandbox strictly one by one.
-	coordAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(sandboxPort))
-	coordLn, coordErr := transport.ListenTCP(ctx, coordAddr)
 	var coordConn net.Conn
 	var coordReader *bufio.Reader
-	coordReadyCh := make(chan net.Conn, 1)
-	if coordErr == nil {
-		defer coordLn.Close()
-		go func() {
-			for {
-				raw, aErr := coordLn.Accept()
-				if aErr != nil {
-					return
+
+	// 1. WaterWall-style In-Tunnel Lockstep Coordinator ("COORD000" over RouteProtoProbe 0xFF):
+	// Multiplexes benchmark orchestration directly through the live tunnel (zero extra coordinator port needed).
+	if c.relayDriver != nil {
+		if liveEng := c.relayDriver.GetEngine(t.Id); liveEng != nil && liveEng.IsAlive() {
+			if s, err := liveEng.ClaimReverseStream(2500 * time.Millisecond); err == nil {
+				initPayload, _ := json.Marshal(inTunnelCoordInit{
+					ScanCommand: cmd,
+					BasePort:    sandboxPort,
+					SinglePort:  customTestPort > 0,
+				})
+				_ = s.SetDeadline(time.Now().Add(4 * time.Second))
+				if pErr := protocol.WriteRoutingHeader(s, protocol.RouteProtoProbe, 0); pErr == nil {
+					if _, wErr := fmt.Fprintf(s, "COORD000%s\n", initPayload); wErr == nil {
+						r := bufio.NewReader(s)
+						if ack, rErr := r.ReadString('\n'); rErr == nil && strings.TrimSpace(ack) == "COORD_OK" {
+							_ = s.SetDeadline(time.Time{})
+							coordConn = s
+							coordReader = r
+							exitCheckedIn = true
+							inTunnelCoord = true
+							c.logger.WithField("tunnel_id", t.Id).Info("[Benchmark] Exit node connected via WaterWall-style in-tunnel coordinator (zero extra port)")
+						}
+					}
 				}
-				action, inspected, iErr := transport.InspectTCPTraffic(raw, password, false)
-				if iErr != nil || action != transport.ActionReverseCarrier {
-					_ = raw.Close()
-					continue
-				}
-				select {
-				case coordReadyCh <- inspected:
-					return
-				default:
-					_ = inspected.Close()
+				if !inTunnelCoord {
+					_ = s.Close()
 				}
 			}
-		}()
+		}
+	}
 
-		c.logger.WithField("coordPort", sandboxPort).Info("[Benchmark] Waiting for Exit node to connect to 1-by-1 lockstep coordinator...")
-		select {
-		case <-ctx.Done():
-			c.handleBenchmarkInterruption(t.Id, sCtx.getSignal(), scanMode, results, 0)
-			return
-		case conn := <-coordReadyCh:
-			coordConn = conn
-			coordReader = bufio.NewReader(coordConn)
-			exitCheckedIn = true
-			c.logger.WithField("remote", conn.RemoteAddr().String()).Info("[Benchmark] Exit node connected to 1-by-1 lockstep coordinator")
-		case <-time.After(10 * time.Second):
-			c.logger.Warn("[Benchmark] Exit coordinator did not connect within 10s; proceeding with candidate evaluation")
+	// 2. Fallback: External TCP 1-by-1 Lockstep Benchmark Coordinator on sandboxPort (e.g. 58443 or customTestPort)
+	if !exitCheckedIn {
+		coordAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(sandboxPort))
+		coordLn, coordErr := transport.ListenTCP(ctx, coordAddr)
+		coordReadyCh := make(chan net.Conn, 1)
+		if coordErr == nil {
+			defer coordLn.Close()
+			go func() {
+				for {
+					raw, aErr := coordLn.Accept()
+					if aErr != nil {
+						return
+					}
+					action, inspected, iErr := transport.InspectTCPTraffic(raw, password, false)
+					if iErr != nil || action != transport.ActionReverseCarrier {
+						_ = raw.Close()
+						continue
+					}
+					select {
+					case coordReadyCh <- inspected:
+						return
+					default:
+						_ = inspected.Close()
+					}
+				}
+			}()
+
+			c.logger.WithField("coordPort", sandboxPort).Info("[Benchmark] Waiting for Exit node to connect to 1-by-1 lockstep coordinator...")
+			select {
+			case <-ctx.Done():
+				c.handleBenchmarkInterruption(t.Id, sCtx.getSignal(), scanMode, results, 0)
+				return
+			case conn := <-coordReadyCh:
+				coordConn = conn
+				coordReader = bufio.NewReader(coordConn)
+				exitCheckedIn = true
+				c.logger.WithField("remote", conn.RemoteAddr().String()).Info("[Benchmark] Exit node connected to 1-by-1 lockstep coordinator")
+			case <-time.After(10 * time.Second):
+				c.logger.Warn("[Benchmark] Exit coordinator did not connect within 10s; proceeding with candidate evaluation")
+			}
 		}
 	}
 	defer func() {
@@ -672,7 +714,11 @@ func (c *TunnelController) runTunnelBenchmarkSweep(ctx context.Context, t panel.
 
 		candPort := sandboxPort + cand.Index
 		if customTestPort > 0 {
-			candPort = sandboxPort + 1
+			if inTunnelCoord {
+				candPort = sandboxPort // In-tunnel coordinator doesn't occupy sandboxPort
+			} else {
+				candPort = sandboxPort + 1
+			}
 		}
 		item := c.evaluateCandidate(ctx, t, cand, candPort, password, waitTimeout, requestExitCandidate)
 		if item != nil {
@@ -982,6 +1028,63 @@ func (c *TunnelController) reportScanError(tunnelId int, errMsg string) {
 	})
 }
 
+func (c *TunnelController) handleInTunnelBenchmarkCoord(tunnelId int, stream net.Conn) {
+	if c.relayDriver == nil {
+		_ = stream.Close()
+		return
+	}
+	reader := bufio.NewReader(stream)
+	_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := reader.ReadString('\n')
+	_ = stream.SetReadDeadline(time.Time{})
+	if err != nil {
+		_ = stream.Close()
+		return
+	}
+	var initReq inTunnelCoordInit
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &initReq); err != nil || initReq.ScanCommand == nil {
+		_ = stream.Close()
+		return
+	}
+	t, ok := c.relayDriver.GetTunnelInfo(tunnelId)
+	if !ok {
+		_ = stream.Close()
+		return
+	}
+	_ = stream.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if _, err := fmt.Fprintf(stream, "COORD_OK\n"); err != nil {
+		_ = stream.Close()
+		return
+	}
+	_ = stream.SetWriteDeadline(time.Time{})
+
+	// Cancel any existing stale sandbox for this tunnel before taking ownership
+	c.stopEchoServers(tunnelId)
+
+	exitSandboxMu.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	state := &exitSandboxState{cancel: cancel}
+	exitSandboxes[tunnelId] = state
+	exitSandboxMu.Unlock()
+
+	defer func() {
+		_ = stream.Close()
+		c.stopEchoServersIfMatch(tunnelId, state)
+	}()
+
+	sandboxPort := initReq.BasePort
+	if sandboxPort <= 0 {
+		sandboxPort = SandboxCarrierPort
+	}
+	customPort := 0
+	if initReq.SinglePort {
+		customPort = sandboxPort
+	}
+
+	c.logger.WithFields(log.Fields{"tunnel_id": tunnelId, "basePort": sandboxPort, "singlePort": initReq.SinglePort}).Info("[Benchmark] Exit accepted WaterWall-style in-tunnel benchmark coordinator")
+	c.runExitLockstepSession(ctx, state, t, initReq.ScanCommand, sandboxPort, customPort, true, stream, reader)
+}
+
 func (c *TunnelController) handleExitScanCommand(t panel.TunnelInfo) {
 	cmd := t.ScanCommand
 	if cmd == nil || cmd.ProbeNow || cmd.Signal != "" {
@@ -999,11 +1102,8 @@ func (c *TunnelController) handleExitScanCommand(t panel.TunnelInfo) {
 	exitSandboxMu.Unlock()
 
 	go func() {
-		transport.AcquireBenchmarkRawGuards()
-		defer transport.ReleaseBenchmarkRawGuards()
-		defer c.stopEchoServers(t.Id)
+		defer c.stopEchoServersIfMatch(t.Id, state)
 
-		candidates := BuildBenchmarkCandidates(cmd, t.RelayConfig)
 		sandboxPort := SandboxCarrierPort
 		customTestPort := 0
 		if cmd.TcpTestPort > 1024 && cmd.TcpTestPort != 49999 {
@@ -1011,92 +1111,15 @@ func (c *TunnelController) handleExitScanCommand(t panel.TunnelInfo) {
 			customTestPort = cmd.TcpTestPort
 		}
 
-		acquireBenchmarkPortGuard(sandboxPort, customTestPort)
-		defer releaseBenchmarkPortGuard(sandboxPort, customTestPort)
-
-		password := "archnet-default-secret"
-		direction := "reverse"
 		entryIP := t.RemoteIP
+		password := "archnet-default-secret"
 		if t.RelayConfig != nil {
-		 if t.RelayConfig.Password != "" {
-		  password = t.RelayConfig.Password
-		 }
-		 if t.RelayConfig.Direction != "" {
-		  direction = t.RelayConfig.Direction
-		 }
-		 if t.RelayConfig.EntryOverrideIP != "" {
-		  entryIP = t.RelayConfig.EntryOverrideIP
-		 }
-		}
-
-		exitBindIP := "0.0.0.0"
-		// Always bind 0.0.0.0 on Exit node because cloud VPS instances (Hetzner, AWS, etc.)
-		// use internal private IPs with 1:1 NAT; binding t.LocalIP fails with EADDRNOTAVAIL.
-
-		startSingleExitCandidate := func(cand BenchmarkCandidate) *relay.Engine {
-			candDirection := cand.Direction
-			if candDirection == "" {
-				candDirection = direction
+			if t.RelayConfig.Password != "" {
+				password = t.RelayConfig.Password
 			}
-			exitCertMode := ""
-			spec := transport.GetTransportSpec(cand.Transport)
-			if spec.NeedsTLSServerCfg || spec.IsQuic {
-				exitCertMode = "self"
+			if t.RelayConfig.EntryOverrideIP != "" {
+				entryIP = t.RelayConfig.EntryOverrideIP
 			}
-
-			var spoofSrcIP, spoofPeerSrcIP, spoofInterface, spoofProfile string
-			if cand.Transport == "spoof" {
-				spoofProfile = "bip"
-				if t.RelayConfig != nil && t.RelayConfig.SpoofPeerSrcIP != "" {
-					spoofSrcIP = t.RelayConfig.SpoofPeerSrcIP
-					spoofPeerSrcIP = t.RelayConfig.SpoofSrcIP
-					spoofInterface = t.RelayConfig.SpoofInterface
-					if t.RelayConfig.SpoofProfile != "" {
-						spoofProfile = t.RelayConfig.SpoofProfile
-					}
-				} else {
-					spoofSrcIP = "82.115.26.174"
-					spoofPeerSrcIP = "185.143.234.201"
-				}
-			}
-
-			candPort := sandboxPort + cand.Index
-			if customTestPort > 0 {
-				candPort = sandboxPort + 1
-			}
-
-			eng := relay.NewEngine(relay.Config{
-				TunnelID:           t.Id*1000 + cand.Index,
-				Role:               "exit",
-				Direction:          candDirection,
-				Transport:          cand.Transport,
-				CarrierPort:        candPort,
-				ListenIP:           exitBindIP,
-				EntryServerIP:      entryIP,
-				TargetIP:           "127.0.0.1",
-				SNI:                cand.SNI,
-				Password:           password,
-				UseHalfDuplex:      cand.UseHalfDuplex,
-				UseFisher:          false,
-				FisherConnections:  1,
-				MinHeldConnections: 6,
-				CertMode:           exitCertMode,
-				SpoofSrcIP:         spoofSrcIP,
-				SpoofPeerSrcIP:     spoofPeerSrcIP,
-				SpoofInterface:     spoofInterface,
-				SpoofProfile:       spoofProfile,
-				Logger:             c.logger,
-			})
-			if err := eng.Start(); err != nil {
-				c.logger.WithFields(log.Fields{"idx": cand.Index, "transport": cand.Transport, "err": err}).Warn("[Benchmark] Exit sandbox engine failed to start")
-				return nil
-			}
-			return eng
-		}
-
-		candByIdx := make(map[int]BenchmarkCandidate, len(candidates))
-		for _, cand := range candidates {
-			candByIdx[cand.Index] = cand
 		}
 
 		// Connect to Entry's 1-by-1 Lockstep Coordinator on entryIP:sandboxPort
@@ -1123,66 +1146,29 @@ func (c *TunnelController) handleExitScanCommand(t panel.TunnelInfo) {
 		if coordConn != nil {
 			defer coordConn.Close()
 			c.logger.WithField("coordAddr", coordAddr).Info("[Benchmark] Exit connected to Entry 1-by-1 lockstep coordinator")
-			reader := bufio.NewReader(coordConn)
-			var activeEng *relay.Engine
-			defer func() {
-				if activeEng != nil {
-					_ = activeEng.Close()
-				}
-			}()
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-				_ = coordConn.SetReadDeadline(time.Now().Add(60 * time.Second))
-				line, rErr := reader.ReadString('\n')
-				if rErr != nil {
-					return
-				}
-				line = strings.TrimSpace(line)
-				if line == "STOP" {
-					return
-				}
-				if strings.HasPrefix(line, "START ") {
-					idxStr := strings.TrimSpace(strings.TrimPrefix(line, "START "))
-					candIdx, pErr := strconv.Atoi(idxStr)
-					if pErr != nil {
-						continue
-					}
-					if activeEng != nil {
-						_ = activeEng.Close()
-						activeEng = nil
-						state.mu.Lock()
-						state.engines = nil
-						state.mu.Unlock()
-						time.Sleep(50 * time.Millisecond)
-					}
-					if cand, ok := candByIdx[candIdx]; ok {
-						activeEng = startSingleExitCandidate(cand)
-						if activeEng != nil {
-							state.mu.Lock()
-							state.engines = []*relay.Engine{activeEng}
-							state.mu.Unlock()
-						}
-					}
-					_ = coordConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-					_, _ = fmt.Fprintf(coordConn, "READY %d\n", candIdx)
-				}
-			}
+			c.runExitLockstepSession(ctx, state, t, cmd, sandboxPort, customTestPort, false, coordConn, bufio.NewReader(coordConn))
+			return
 		}
 
 		// Fallback if coordinator port was unreachable: start candidates sequentially
+		transport.AcquireBenchmarkRawGuards()
+		defer transport.ReleaseBenchmarkRawGuards()
+		acquireBenchmarkPortGuard(sandboxPort, customTestPort)
+		defer releaseBenchmarkPortGuard(sandboxPort, customTestPort)
+
 		c.logger.Warn("[Benchmark] Coordinator unreachable; falling back to parallel candidate sandbox engines")
+		candidates := BuildBenchmarkCandidates(cmd, t.RelayConfig)
 		for _, cand := range candidates {
 			select {
 			case <-ctx.Done():
 				return
 			default:
 			}
-			if eng := startSingleExitCandidate(cand); eng != nil {
+			candPort := sandboxPort + cand.Index
+			if customTestPort > 0 {
+				candPort = sandboxPort + 1
+			}
+			if eng := c.startSingleExitCandidate(t, cand, candPort); eng != nil {
 				state.mu.Lock()
 				state.engines = append(state.engines, eng)
 				state.mu.Unlock()
@@ -1194,6 +1180,179 @@ func (c *TunnelController) handleExitScanCommand(t panel.TunnelInfo) {
 		case <-time.After(600 * time.Second):
 		}
 	}()
+}
+
+func (c *TunnelController) startSingleExitCandidate(t panel.TunnelInfo, cand BenchmarkCandidate, candPort int) *relay.Engine {
+	password := "archnet-default-secret"
+	direction := "reverse"
+	entryIP := t.RemoteIP
+	if t.RelayConfig != nil {
+		if t.RelayConfig.Password != "" {
+			password = t.RelayConfig.Password
+		}
+		if t.RelayConfig.Direction != "" {
+			direction = t.RelayConfig.Direction
+		}
+		if t.RelayConfig.EntryOverrideIP != "" {
+			entryIP = t.RelayConfig.EntryOverrideIP
+		}
+	}
+	candDirection := cand.Direction
+	if candDirection == "" {
+		candDirection = direction
+	}
+	exitCertMode := ""
+	spec := transport.GetTransportSpec(cand.Transport)
+	if spec.NeedsTLSServerCfg || spec.IsQuic {
+		exitCertMode = "self"
+	}
+
+	var spoofSrcIP, spoofPeerSrcIP, spoofInterface, spoofProfile string
+	if cand.Transport == "spoof" {
+		spoofProfile = "bip"
+		if t.RelayConfig != nil && t.RelayConfig.SpoofPeerSrcIP != "" {
+			spoofSrcIP = t.RelayConfig.SpoofPeerSrcIP
+			spoofPeerSrcIP = t.RelayConfig.SpoofSrcIP
+			spoofInterface = t.RelayConfig.SpoofInterface
+			if t.RelayConfig.SpoofProfile != "" {
+				spoofProfile = t.RelayConfig.SpoofProfile
+			}
+		} else {
+			spoofSrcIP = "82.115.26.174"
+			spoofPeerSrcIP = "185.143.234.201"
+		}
+	}
+
+	eng := relay.NewEngine(relay.Config{
+		TunnelID:           t.Id*1000 + cand.Index,
+		Role:               "exit",
+		Direction:          candDirection,
+		Transport:          cand.Transport,
+		CarrierPort:        candPort,
+		ListenIP:           "0.0.0.0",
+		EntryServerIP:      entryIP,
+		TargetIP:           "127.0.0.1",
+		SNI:                cand.SNI,
+		Password:           password,
+		UseHalfDuplex:      cand.UseHalfDuplex,
+		UseFisher:          false,
+		FisherConnections:  1,
+		MinHeldConnections: 6,
+		CertMode:           exitCertMode,
+		SpoofSrcIP:         spoofSrcIP,
+		SpoofPeerSrcIP:     spoofPeerSrcIP,
+		SpoofInterface:     spoofInterface,
+		SpoofProfile:       spoofProfile,
+		Logger:             c.logger,
+	})
+	if err := eng.Start(); err != nil {
+		c.logger.WithFields(log.Fields{"idx": cand.Index, "transport": cand.Transport, "err": err}).Warn("[Benchmark] Exit sandbox engine failed to start")
+		return nil
+	}
+	return eng
+}
+
+func (c *TunnelController) runExitLockstepSession(
+	ctx context.Context,
+	state *exitSandboxState,
+	t panel.TunnelInfo,
+	cmd *panel.ScanCommand,
+	sandboxPort int,
+	customTestPort int,
+	inTunnelCoord bool,
+	coordConn net.Conn,
+	reader *bufio.Reader,
+) {
+	transport.AcquireBenchmarkRawGuards()
+	defer transport.ReleaseBenchmarkRawGuards()
+	acquireBenchmarkPortGuard(sandboxPort, customTestPort)
+	defer releaseBenchmarkPortGuard(sandboxPort, customTestPort)
+
+	candidates := BuildBenchmarkCandidates(cmd, t.RelayConfig)
+	candByIdx := make(map[int]BenchmarkCandidate, len(candidates))
+	for _, cand := range candidates {
+		candByIdx[cand.Index] = cand
+	}
+
+	var activeEng *relay.Engine
+	defer func() {
+		if activeEng != nil {
+			_ = activeEng.Close()
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		_ = coordConn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		line, rErr := reader.ReadString('\n')
+		if rErr != nil {
+			return
+		}
+		line = strings.TrimSpace(line)
+		if line == "STOP" {
+			return
+		}
+		if strings.HasPrefix(line, "START ") {
+			idxStr := strings.TrimSpace(strings.TrimPrefix(line, "START "))
+			candIdx, pErr := strconv.Atoi(idxStr)
+			if pErr != nil {
+				continue
+			}
+			if activeEng != nil {
+				_ = activeEng.Close()
+				activeEng = nil
+				state.mu.Lock()
+				state.engines = nil
+				state.mu.Unlock()
+				time.Sleep(50 * time.Millisecond)
+			}
+			if cand, ok := candByIdx[candIdx]; ok {
+				candPort := sandboxPort + cand.Index
+				if customTestPort > 0 {
+					if inTunnelCoord {
+						candPort = sandboxPort
+					} else {
+						candPort = sandboxPort + 1
+					}
+				}
+				activeEng = c.startSingleExitCandidate(t, cand, candPort)
+				if activeEng != nil {
+					state.mu.Lock()
+					state.engines = []*relay.Engine{activeEng}
+					state.mu.Unlock()
+				}
+			}
+			_ = coordConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_, _ = fmt.Fprintf(coordConn, "READY %d\n", candIdx)
+		}
+	}
+}
+
+func (c *TunnelController) stopEchoServersIfMatch(tunnelId int, expected *exitSandboxState) {
+	exitSandboxMu.Lock()
+	state, exists := exitSandboxes[tunnelId]
+	if !exists || state != expected {
+		exitSandboxMu.Unlock()
+		return
+	}
+	delete(exitSandboxes, tunnelId)
+	exitSandboxMu.Unlock()
+
+	if state.cancel != nil {
+		state.cancel()
+	}
+	state.mu.Lock()
+	for _, eng := range state.engines {
+		if eng != nil {
+			_ = eng.Close()
+		}
+	}
+	state.engines = nil
+	state.mu.Unlock()
 }
 
 func (c *TunnelController) stopEchoServers(tunnelId int) {

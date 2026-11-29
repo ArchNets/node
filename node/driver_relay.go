@@ -2,6 +2,7 @@ package node
 
 import (
 	"encoding/json"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,18 +18,21 @@ import (
 type RelayDriver struct {
 	mu             sync.Mutex
 	engines        map[int]*relay.Engine
+	tunnelInfos    map[int]panel.TunnelInfo
 	lastErrors     map[int]string
 	unsentUpload   map[int]int64
 	unsentDownload map[int]int64
 	pendingSamples map[int]*panel.BandwidthSamplePayload
 	samplesMu      sync.Mutex
 	onPoolActiveFn atomic.Pointer[func(int)]
+	onBenchCoordFn atomic.Pointer[func(int, net.Conn)]
 	logger         *log.Entry
 }
 
 func NewRelayDriver(logger *log.Entry) *RelayDriver {
 	return &RelayDriver{
 		engines:        make(map[int]*relay.Engine),
+		tunnelInfos:    make(map[int]panel.TunnelInfo),
 		lastErrors:     make(map[int]string),
 		unsentUpload:   make(map[int]int64),
 		unsentDownload: make(map[int]int64),
@@ -88,6 +92,29 @@ func (d *RelayDriver) handlePoolActive(tunnelID int) {
 	}
 }
 
+func (d *RelayDriver) SetBenchmarkCoordHandler(fn func(tunnelID int, stream net.Conn)) {
+	if fn == nil {
+		d.onBenchCoordFn.Store(nil)
+		return
+	}
+	d.onBenchCoordFn.Store(&fn)
+}
+
+func (d *RelayDriver) handleBenchmarkCoord(tunnelID int, stream net.Conn) {
+	if fnPtr := d.onBenchCoordFn.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(tunnelID, stream)
+		return
+	}
+	_ = stream.Close()
+}
+
+func (d *RelayDriver) GetTunnelInfo(tunnelID int) (panel.TunnelInfo, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	t, ok := d.tunnelInfos[tunnelID]
+	return t, ok
+}
+
 func (d *RelayDriver) QueueProbeSample(tunnelID int, sample *telemetry.BandwidthSample) {
 	if sample == nil {
 		return
@@ -109,6 +136,10 @@ func (d *RelayDriver) QueueProbeSample(tunnelID int, sample *telemetry.Bandwidth
 func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.tunnelInfos == nil {
+		d.tunnelInfos = make(map[int]panel.TunnelInfo)
+	}
+	d.tunnelInfos[t.Id] = t
 
 	var forwarderRules []routing.ForwarderRule
 	for _, f := range t.Forwarders {
@@ -386,6 +417,7 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		Logger:             d.logger,
 		OnProbeSample:      d.QueueProbeSample,
 		OnPoolActive:       d.handlePoolActive,
+		OnBenchmarkCoord:   d.handleBenchmarkCoord,
 	}
 
 	// If existing engine is running and carrier settings are identical, update forwarders in-place without restarting

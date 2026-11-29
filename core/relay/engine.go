@@ -80,6 +80,7 @@ type Config struct {
 	Logger             *log.Entry
 	OnProbeSample      func(tunnelID int, sample *telemetry.BandwidthSample)
 	OnPoolActive       func(tunnelID int)
+	OnBenchmarkCoord   func(tunnelID int, stream net.Conn)
 }
 
 type pooledStream struct {
@@ -2306,7 +2307,13 @@ func (e *Engine) serveExitStream(stream net.Conn) {
 	case routing.RouteProtoTUN:
 		e.runL3StreamDuplex(stream)
 	case routing.RouteProtoProbe:
-		telemetry.HandleExitProbeStream(stream, e.Stats)
+		var coordCb func(net.Conn)
+		if e.cfg.OnBenchmarkCoord != nil {
+			coordCb = func(s net.Conn) {
+				e.cfg.OnBenchmarkCoord(e.cfg.TunnelID, s)
+			}
+		}
+		telemetry.HandleExitProbeStreamWithCoord(stream, e.Stats, coordCb)
 	default:
 		_ = stream.Close()
 	}

@@ -73,7 +73,18 @@ func ClassifyProbeStatus(uploadMbps, downloadMbps float64, rttMs, packetLoss int
 
 // HandleExitProbeStream processes stream 0xFF on the Exit server.
 func HandleExitProbeStream(stream net.Conn, stats *Stats) {
-	defer stream.Close()
+	HandleExitProbeStreamWithCoord(stream, stats, nil)
+}
+
+// HandleExitProbeStreamWithCoord processes stream 0xFF on the Exit server,
+// delegating "COORD000" in-tunnel benchmark coordinator streams to onCoord if provided.
+func HandleExitProbeStreamWithCoord(stream net.Conn, stats *Stats, onCoord func(net.Conn)) {
+	closeOnReturn := true
+	defer func() {
+		if closeOnReturn {
+			_ = stream.Close()
+		}
+	}()
 	_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
 
 	var prefix [7]byte
@@ -83,6 +94,18 @@ func HandleExitProbeStream(stream net.Conn, stats *Stats) {
 
 	cmdPrefix := string(prefix[:])
 	switch {
+	case cmdPrefix == "COORD00":
+		var b [1]byte
+		if _, err := io.ReadFull(stream, b[:]); err != nil || b[0] != '0' {
+			return
+		}
+		if onCoord != nil {
+			closeOnReturn = false
+			_ = stream.SetDeadline(time.Time{})
+			onCoord(stream)
+		}
+		return
+
 	case strings.HasPrefix(cmdPrefix, "PING000"):
 		var b [1]byte
 		if _, err := io.ReadFull(stream, b[:]); err != nil {
@@ -454,6 +477,7 @@ func measureUploadBurst(claimStreamFn func(timeout time.Duration) (net.Conn, err
 	cmdBytes := fmt.Appendf(nil, "UPLOAD:%d\n", durSec)
 
 	var totalBytes atomic.Int64
+	var srvTotalBytes atomic.Int64
 	var wg sync.WaitGroup
 	start := time.Now()
 	deadline := start.Add(duration)
@@ -492,14 +516,25 @@ func measureUploadBurst(claimStreamFn func(timeout time.Duration) (net.Conn, err
 			var resp [8]byte
 			if _, err := io.ReadFull(s, resp[:]); err == nil {
 				srvBytes := int64(binary.BigEndian.Uint64(resp[:]))
-				if srvBytes > 0 && warmup == 0 {
-					sent = srvBytes
+				if srvBytes > 0 {
+					srvTotalBytes.Add(srvBytes)
 				}
 			}
 			totalBytes.Add(sent)
 		}(stream)
 	}
 	wg.Wait()
+
+	if srvBytes := srvTotalBytes.Load(); srvBytes > 0 {
+		fullElapsed := time.Since(start).Seconds()
+		if fullElapsed <= 0.05 {
+			fullElapsed = duration.Seconds()
+		}
+		if stats != nil {
+			stats.AddUpload(srvBytes)
+		}
+		return int64(float64(srvBytes) / fullElapsed), nil
+	}
 
 	sentBytes := totalBytes.Load()
 	measureDur := duration - warmup
