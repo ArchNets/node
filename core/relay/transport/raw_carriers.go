@@ -149,6 +149,17 @@ type icmpPacketConn struct {
 	rules     [][]string
 }
 
+var xdiClientIdentCounter atomic.Uint32
+
+func nextXDIClientIdent(basePort int) uint16 {
+	seq := xdiClientIdentCounter.Add(1)
+	id := uint16((uint32(basePort) + seq) & 0xFFFF)
+	if id == 0 {
+		id = 1
+	}
+	return id
+}
+
 func (c *icmpPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	host := addr.String()
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -166,8 +177,12 @@ func (c *icmpPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if c.isServer {
 		icmpType = icmpEchoReply
 		dirByte = xdiDirServerToClient
-		if packed := c.peerIDSeq.Load(); packed != 0 {
+		if uAddr, ok := addr.(*net.UDPAddr); ok && uAddr.Port > 0 {
+			ident = uint16(uAddr.Port)
+		} else if packed := c.peerIDSeq.Load(); packed != 0 {
 			ident = uint16(packed >> 16)
+		}
+		if packed := c.peerIDSeq.Load(); packed != 0 {
 			seq = uint16(packed & 0xFFFF)
 		}
 	}
@@ -222,13 +237,22 @@ func (c *icmpPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if !bytes.Equal(buf[8:12], c.tag[:]) || buf[12] != expectedDir {
 			continue
 		}
-		if c.isServer {
-			peerIdent := uint32(binary.BigEndian.Uint16(buf[4:6]))
-			peerSeq := uint32(binary.BigEndian.Uint16(buf[6:8]))
-			c.peerIDSeq.Store((peerIdent << 16) | peerSeq)
+		peerIdent := binary.BigEndian.Uint16(buf[4:6])
+		if !c.isServer {
+			if peerIdent != c.ident {
+				continue
+			}
+			copied := copy(p, buf[8+xdiMetaLen:n])
+			return copied, &net.UDPAddr{IP: net.ParseIP(addr.String()), Port: int(c.ident)}, nil
+		}
+		peerSeq := uint32(binary.BigEndian.Uint16(buf[6:8]))
+		c.peerIDSeq.Store((uint32(peerIdent) << 16) | peerSeq)
+		retPort := int(peerIdent)
+		if retPort == 0 {
+			retPort = int(c.ident)
 		}
 		copied := copy(p, buf[8+xdiMetaLen:n])
-		return copied, &net.UDPAddr{IP: net.ParseIP(addr.String()), Port: int(c.ident)}, nil
+		return copied, &net.UDPAddr{IP: net.ParseIP(addr.String()), Port: retPort}, nil
 	}
 }
 
@@ -583,7 +607,7 @@ func DialXDICarrier(ctx context.Context, addr, password string, port int, settin
  tag := deriveScopedTag(password, 1, port)
  if os.Geteuid() == 0 && host != "127.0.0.1" {
   if rawConn, rErr := openBestRawConn(1, "ip4:icmp", "0.0.0.0", "", 0); rErr == nil {
-   ident := uint16(port & 0xFFFF)
+   ident := nextXDIClientIdent(port)
    wrapped := &icmpPacketConn{
     PacketConn: rawConn,
     isServer:   false,
