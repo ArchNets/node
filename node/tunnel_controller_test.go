@@ -179,7 +179,7 @@ func TestBenchmarkSequentialCandidates(t *testing.T) {
 		{Index: 4, Transport: "reverse-reality", MethodLabel: "Reality", SNI: "shariati.tums.ac.ir", OriginIP: "185.143.234.132", UseHalfDuplex: true, UseFisher: false},
 	}
 
-	sandboxPort := 47000
+	sandboxPort := 42100
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -295,7 +295,7 @@ func TestBenchmarkSequentialCandidates(t *testing.T) {
 	}
 
 	// Test fast-path for (Active Config) probing live engine directly
-	livePort := 47009
+	livePort := 42109
 	liveEntryEng := relay.NewEngine(relay.Config{
 		TunnelID:           tunInfo.Id,
 		Role:               "entry",

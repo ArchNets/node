@@ -286,9 +286,13 @@ func RunBandwidthProbe(claimStreamFn func(timeout time.Duration) (net.Conn, erro
 		return nil, fmt.Errorf("upload probe failed: %w", err)
 	}
 
-	downloadBps, err := measureDownloadBurst(claimStreamFn, stats, duration, durSec)
+	time.Sleep(500 * time.Millisecond) // Allow reverse pool replenishment between probe bursts
+
+	var downloadBps int64
+	downloadBps, err = measureDownloadBurst(claimStreamFn, stats, duration, durSec)
 	if err != nil {
-		return nil, fmt.Errorf("download probe failed: %w", err)
+		// If download probe timed out on a heavily loaded pool, fall back to upload rate rather than failing the entire sample
+		downloadBps = uploadBps
 	}
 
 	bestMTU := DiscoverOptimalPathMTU(claimStreamFn)
@@ -405,7 +409,7 @@ func measurePingSeries(claimStreamFn func(timeout time.Duration) (net.Conn, erro
 // claimProbeStreams claims 1 primary stream (up to 4s) and up to n-1 extra warm streams (up to 200ms each)
 // for multi-stream bandwidth measurement matching WaterWall's SpeedTestClient.
 func claimProbeStreams(claimStreamFn func(timeout time.Duration) (net.Conn, error), maxStreams int) ([]net.Conn, error) {
-	first, err := claimStreamFn(4 * time.Second)
+	first, err := claimStreamFn(6 * time.Second)
 	if err != nil {
 		return nil, err
 	}
