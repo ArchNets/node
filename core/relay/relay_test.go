@@ -3000,3 +3000,103 @@ func TestSharedCarrierFallbackUserForwarder(t *testing.T) {
 		t.Fatalf("expected fallback forwarder to receive port=443 & payload, got port=%d payload=%v", gotPort.Load(), gotPayload.Load())
 	}
 }
+
+func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
+	for _, tr := range []string{"scrap", "sudoku"} {
+		t.Run(tr, func(t *testing.T) {
+			// Pick 3 free ports: target echo service, entry forwarder, carrier port
+			allocPort := func() int {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := ln.Addr().(*net.TCPAddr).Port
+				_ = ln.Close()
+				return p
+			}
+			echoPort := allocPort()
+			fwdPort := allocPort()
+			carrierPort := allocPort()
+
+			echoLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", echoPort))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer echoLn.Close()
+			go func() {
+				for {
+					c, aErr := echoLn.Accept()
+					if aErr != nil {
+						return
+					}
+					go func(conn net.Conn) {
+						defer conn.Close()
+						_, _ = io.Copy(conn, conn)
+					}(c)
+				}
+			}()
+
+			pw := "relay-" + tr + "-secret"
+			entryEng := NewEngine(Config{
+				TunnelID:           980,
+				Role:               "entry",
+				Transport:          tr,
+				CarrierPort:        carrierPort,
+				ListenIP:           "127.0.0.1",
+				Password:           pw,
+				SNI:                "api.example.com",
+				MinHeldConnections: 2,
+				Forwarders: []routing.ForwarderRule{
+					{Protocol: "tcp", ListenIP: "127.0.0.1", ListenPort: fwdPort, TargetIP: "127.0.0.1", TargetPort: echoPort},
+				},
+			})
+			if err := entryEng.Start(); err != nil {
+				t.Fatalf("entryEng.Start (%s): %v", tr, err)
+			}
+			defer entryEng.Close()
+
+			exitEng := NewEngine(Config{
+				TunnelID:           980,
+				Role:               "exit",
+				Transport:          tr,
+				CarrierPort:        carrierPort,
+				ListenIP:           "127.0.0.1",
+				EntryServerIP:      "127.0.0.1",
+				TargetIP:           "127.0.0.1",
+				Password:           pw,
+				SNI:                "api.example.com",
+				MinHeldConnections: 2,
+			})
+			if err := exitEng.Start(); err != nil {
+				t.Fatalf("exitEng.Start (%s): %v", tr, err)
+			}
+			defer exitEng.Close()
+
+			// Wait for warm pool
+			dl := time.Now().Add(4 * time.Second)
+			for time.Now().Before(dl) && entryEng.Stats.PoolIdleConnections.Load() == 0 {
+				time.Sleep(25 * time.Millisecond)
+			}
+			if entryEng.Stats.PoolIdleConnections.Load() == 0 {
+				t.Fatalf("%s exit did not warm reverse pool", tr)
+			}
+
+			cli, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwdPort), 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial forwarder (%s): %v", tr, err)
+			}
+			defer cli.Close()
+			msg := []byte("PAYLOAD_THROUGH_" + tr + "_1234567890")
+			if _, err := cli.Write(msg); err != nil {
+				t.Fatalf("write forwarder (%s): %v", tr, err)
+			}
+			reply := make([]byte, len(msg))
+			if _, err := io.ReadFull(cli, reply); err != nil {
+				t.Fatalf("read forwarder (%s): %v", tr, err)
+			}
+			if !bytes.Equal(msg, reply) {
+				t.Fatalf("%s echo mismatch: got %q want %q", tr, reply, msg)
+			}
+		})
+	}
+}

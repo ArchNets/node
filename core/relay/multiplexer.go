@@ -340,6 +340,32 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 			}
 		}
 
+		// 1b. Check for Sudoku printable-ASCII carrier match
+		for _, target := range snapshot {
+			if target.Handler != nil && target.Transport == "sudoku" {
+				if transport.VerifySudokuInitiator(target.Password, fullCaptured) {
+					_ = conn.SetDeadline(time.Time{})
+					pConn := transport.NewPrefixConn(conn, fullCaptured)
+					target.Handler(pConn)
+					return
+				}
+			}
+		}
+
+		// 1c. Check for Scrap HTTP/1.1 chunked POST carrier match
+		if bytes.HasPrefix(fullCaptured, []byte("POST ")) {
+			for _, target := range snapshot {
+				if target.Handler != nil && target.Transport == "scrap" {
+					if transport.VerifyScrapInitiator(target.Password, fullCaptured) {
+						_ = conn.SetDeadline(time.Time{})
+						pConn := transport.NewPrefixConn(conn, fullCaptured)
+						target.Handler(pConn)
+						return
+					}
+				}
+			}
+		}
+
 		// 2. Check for Raw TCP / TCPMux / L3-TCP carrier token match
 		if len(fullCaptured) >= 32 {
 			for _, target := range snapshot {

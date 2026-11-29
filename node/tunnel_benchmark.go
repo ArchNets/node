@@ -126,14 +126,14 @@ type BenchmarkCandidate struct {
 
 var (
 	reverseBenchmarkTransports = []string{
-		"stealth", "tcpmux", "tcp", "ws-reverse", "wsmux",
+		"stealth", "scrap", "sudoku", "tcpmux", "tcp", "ws-reverse", "wsmux",
 		"wss-reverse", "wssmux", "quic-reverse", "kcp",
 		"pck", "xdi", "tls-reverse", "reverse-reality",
 		"l3-tcp", "l3-udp", "l3-quic", "l3-pck", "l3-xdi",
 		"l3-bip", "l3-ipip", "l3-gre", "l3-fou-gre", "l3-6to4", "l3-6to4-gre", "l3-dtls", "l3-quic-v1", "l3-rudp-fec", "l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp", "spoof",
 	}
 	directBenchmarkTransports = []string{
-		"stealth", "tcpmux", "wssmux", "quic-reverse", "kcp",
+		"stealth", "scrap", "sudoku", "tcpmux", "wssmux", "quic-reverse", "kcp",
 		"l3-tcp", "l3-udp", "l3-quic", "l3-pck", "l3-xdi",
 		"l3-bip", "l3-ipip", "l3-gre", "l3-fou-gre", "l3-6to4", "l3-6to4-gre", "l3-dtls", "l3-quic-v1", "l3-rudp-fec", "l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp", "spoof",
 	}
@@ -142,6 +142,8 @@ var (
 		transport string
 	}{
 		{"reverse", "stealth"},
+		{"reverse", "scrap"},
+		{"reverse", "sudoku"},
 		{"reverse", "tcpmux"},
 		{"reverse", "tcp"},
 		{"reverse", "ws-reverse"},

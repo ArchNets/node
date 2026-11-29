@@ -176,9 +176,11 @@ func TestBenchmarkSequentialCandidates(t *testing.T) {
 
 	testCandidates := []BenchmarkCandidate{
 		{Index: 1, Transport: "stealth", MethodLabel: "Stealth", UseHalfDuplex: true, UseFisher: false},
-		{Index: 2, Transport: "tcpmux", MethodLabel: "TCPMux", UseHalfDuplex: false, UseFisher: false},
-		{Index: 3, Transport: "tcp", MethodLabel: "Raw TCP", UseHalfDuplex: true, UseFisher: false},
-		{Index: 4, Transport: "reverse-reality", MethodLabel: "Reality", SNI: "shariati.tums.ac.ir", OriginIP: "185.143.234.132", UseHalfDuplex: true, UseFisher: false},
+		{Index: 2, Transport: "scrap", MethodLabel: "Scrap", UseHalfDuplex: false, UseFisher: false},
+		{Index: 3, Transport: "sudoku", MethodLabel: "Sudoku", UseHalfDuplex: false, UseFisher: false},
+		{Index: 4, Transport: "tcpmux", MethodLabel: "TCPMux", UseHalfDuplex: false, UseFisher: false},
+		{Index: 5, Transport: "tcp", MethodLabel: "Raw TCP", UseHalfDuplex: true, UseFisher: false},
+		{Index: 6, Transport: "reverse-reality", MethodLabel: "Reality", SNI: "shariati.tums.ac.ir", OriginIP: "185.143.234.132", UseHalfDuplex: true, UseFisher: false},
 	}
 
 	sandboxPort := 42100

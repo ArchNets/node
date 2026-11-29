@@ -19,6 +19,8 @@ type TransportSpec struct {
 
 var transportCatalog = []TransportSpec{
 	{ID: "stealth", Label: "Stealth (Noise NNpsk0)", DefaultHalfDuplex: true},
+	{ID: "scrap", Label: "Scrap (HTTP POST Upload + Nginx Decoy)", IsMux: true},
+	{ID: "sudoku", Label: "Sudoku (Printable ASCII Mask + Stealth)", IsMux: true},
 	{ID: "tcpmux", Label: "TCPMux (Multiplexed TCP)", IsMux: true},
 	{ID: "tcp", Label: "Raw TCP", DefaultHalfDuplex: true},
 	{ID: "ws-reverse", Label: "WebSocket (Nginx Decoy)", DefaultHalfDuplex: true},

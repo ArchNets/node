@@ -56,27 +56,35 @@ func deriveStealthSessionKeys(psk, sharedSecret, pubC, pubS []byte) (c2sKey, s2c
 // DialStealthCarrier performs the initiator side of the Noise NNpsk0-style X25519 + ChaCha20-Poly1305
 // handshake with randomized frame padding. On the wire, every byte is indistinguishable from random.
 func DialStealthCarrier(dialCtx CarrierDialer, password string) (net.Conn, error) {
+	conn, err := dialCtx()
+	if err != nil {
+		return nil, err
+	}
+	TuneTCPConn(conn)
+	return HandshakeStealthClientConn(conn, password)
+}
+
+// HandshakeStealthClientConn runs the Noise NNpsk0 initiator handshake over an existing stream/connection.
+func HandshakeStealthClientConn(conn net.Conn, password string) (net.Conn, error) {
 	psk, err := deriveStealthPSK(password)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	aead, err := chacha20poly1305.New(psk)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 
 	curve := ecdh.X25519()
 	privC, err := curve.GenerateKey(rand.Reader)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	pubC := privC.PublicKey().Bytes()
 
-	conn, err := dialCtx()
-	if err != nil {
-		return nil, err
-	}
-	TuneTCPConn(conn)
 	_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
 
 	// Build initiator flight: [12B nonce][2B maskedBodyLen][AEAD(32B pubC + 1B padLen + pad)]
@@ -241,6 +249,18 @@ func InspectStealthTraffic(conn net.Conn, password string, hasUserForwarder bool
 
 	_ = conn.Close()
 	return ActionDPIProbe, nil, errors.New("unauthenticated stealth probe dropped")
+}
+
+// HandshakeStealthServerConn runs the Noise NNpsk0 responder handshake over an existing stream/connection.
+func HandshakeStealthServerConn(conn net.Conn, password string) (net.Conn, error) {
+	action, sConn, err := InspectStealthTraffic(conn, password, false)
+	if err != nil {
+		return nil, err
+	}
+	if action != ActionReverseCarrier || sConn == nil {
+		return nil, errors.New("stealth server handshake failed")
+	}
+	return sConn, nil
 }
 
 // StealthConn wraps a net.Conn with ChaCha20-Poly1305 AEAD record encryption and random length padding.

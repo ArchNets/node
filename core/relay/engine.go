@@ -1246,6 +1246,26 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 		}
 		carrierConn = inspectedConn
 
+	case "scrap":
+		action, inspectedConn, err := transport.InspectScrapTraffic(rawConn, e.cfg.Password, hasUserFwd)
+		if err != nil || action != transport.ActionReverseCarrier {
+			if action == transport.ActionUserClient && inspectedConn != nil {
+				go routing.HandleEntryTCPClient(inspectedConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
+			}
+			return
+		}
+		carrierConn = inspectedConn
+
+	case "sudoku":
+		action, inspectedConn, err := transport.InspectSudokuTraffic(rawConn, e.cfg.Password, hasUserFwd)
+		if err != nil || action != transport.ActionReverseCarrier {
+			if action == transport.ActionUserClient && inspectedConn != nil {
+				go routing.HandleEntryTCPClient(inspectedConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
+			}
+			return
+		}
+		carrierConn = inspectedConn
+
 	default: // "reverse-reality"
 		originAddr := e.cfg.OriginIP
 		if originAddr == "" && e.cfg.SNI != "" {
@@ -2193,6 +2213,10 @@ func (e *Engine) dialSingleCarrier() (net.Conn, error) {
 		return transport.DialTCPCarrier(rawDial, e.cfg.Password)
 	case "stealth":
 		return transport.DialStealthCarrier(rawDial, e.cfg.Password)
+	case "scrap":
+		return transport.DialScrapCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
+	case "sudoku":
+		return transport.DialSudokuCarrier(rawDial, e.cfg.Password)
 	case "ws-reverse", "wsmux":
 		return transport.DialWSCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password, e.cfg.WSPath)
 	case "wss-reverse", "wssmux":
