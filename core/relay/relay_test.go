@@ -3002,7 +3002,7 @@ func TestSharedCarrierFallbackUserForwarder(t *testing.T) {
 }
 
 func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
-	for _, tr := range []string{"scrap", "sudoku"} {
+	for _, tr := range []string{"scrap", "sudoku", "rtmp", "rtmps", "stripe", "enet"} {
 		t.Run(tr, func(t *testing.T) {
 			// Pick 3 free ports: target echo service, entry forwarder, carrier port
 			allocPort := func() int {
@@ -3037,6 +3037,10 @@ func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
 			}()
 
 			pw := "relay-" + tr + "-secret"
+			certMode := ""
+			if tr == "rtmps" {
+				certMode = "self"
+			}
 			entryEng := NewEngine(Config{
 				TunnelID:           980,
 				Role:               "entry",
@@ -3045,6 +3049,7 @@ func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
 				ListenIP:           "127.0.0.1",
 				Password:           pw,
 				SNI:                "api.example.com",
+				CertMode:           certMode,
 				MinHeldConnections: 2,
 				Forwarders: []routing.ForwarderRule{
 					{Protocol: "tcp", ListenIP: "127.0.0.1", ListenPort: fwdPort, TargetIP: "127.0.0.1", TargetPort: echoPort},

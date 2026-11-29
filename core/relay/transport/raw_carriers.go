@@ -1388,6 +1388,13 @@ func OpenL3RawCarrier(transportName, bindHost, password string, port int, isServ
 		}
 		return NewDTLS13PacketConn(base, isServer), nil
 
+	case "l3-enet":
+		base, err := openBaseUDPPacketConn(bindHost, port, isServer)
+		if err != nil {
+			return nil, err
+		}
+		return NewENetPacketConn(base, password, isServer), nil
+
 	case "l3-quic-v1":
 		base, err := openBaseUDPPacketConn(bindHost, port, isServer)
 		if err != nil {

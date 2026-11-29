@@ -126,15 +126,15 @@ type BenchmarkCandidate struct {
 
 var (
 	reverseBenchmarkTransports = []string{
-		"stealth", "scrap", "sudoku", "tcpmux", "tcp", "ws-reverse", "wsmux",
+		"stealth", "scrap", "sudoku", "rtmp", "rtmps", "stripe", "enet", "tcpmux", "tcp", "ws-reverse", "wsmux",
 		"wss-reverse", "wssmux", "quic-reverse", "kcp",
 		"pck", "xdi", "tls-reverse", "reverse-reality",
-		"l3-tcp", "l3-udp", "l3-quic", "l3-pck", "l3-xdi",
+		"l3-tcp", "l3-udp", "l3-quic", "l3-pck", "l3-xdi", "l3-enet",
 		"l3-bip", "l3-ipip", "l3-gre", "l3-fou-gre", "l3-6to4", "l3-6to4-gre", "l3-dtls", "l3-quic-v1", "l3-rudp-fec", "l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp", "spoof",
 	}
 	directBenchmarkTransports = []string{
-		"stealth", "scrap", "sudoku", "tcpmux", "wssmux", "quic-reverse", "kcp",
-		"l3-tcp", "l3-udp", "l3-quic", "l3-pck", "l3-xdi",
+		"stealth", "scrap", "sudoku", "rtmp", "rtmps", "stripe", "enet", "tcpmux", "wssmux", "quic-reverse", "kcp",
+		"l3-tcp", "l3-udp", "l3-quic", "l3-pck", "l3-xdi", "l3-enet",
 		"l3-bip", "l3-ipip", "l3-gre", "l3-fou-gre", "l3-6to4", "l3-6to4-gre", "l3-dtls", "l3-quic-v1", "l3-rudp-fec", "l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp", "spoof",
 	}
 	allRouteBenchmarkTransports = []struct {
@@ -144,6 +144,10 @@ var (
 		{"reverse", "stealth"},
 		{"reverse", "scrap"},
 		{"reverse", "sudoku"},
+		{"reverse", "rtmp"},
+		{"reverse", "rtmps"},
+		{"reverse", "stripe"},
+		{"reverse", "enet"},
 		{"reverse", "tcpmux"},
 		{"reverse", "tcp"},
 		{"reverse", "ws-reverse"},
@@ -169,6 +173,7 @@ var (
 		{"reverse", "l3-6to4"},
 		{"reverse", "l3-6to4-gre"},
 		{"reverse", "l3-dtls"},
+		{"reverse", "l3-enet"},
 		{"reverse", "l3-quic-v1"},
 		{"reverse", "l3-rudp-fec"},
 		{"reverse", "l3-dnscrypt"},
@@ -185,6 +190,7 @@ var (
 		{"direct", "l3-6to4"},
 		{"direct", "l3-6to4-gre"},
 		{"direct", "l3-dtls"},
+		{"direct", "l3-enet"},
 		{"direct", "l3-quic-v1"},
 		{"direct", "l3-rudp-fec"},
 		{"direct", "l3-dnscrypt"},
@@ -208,7 +214,7 @@ func buildTransportCandidate(idx int, direction, tr, baseSNI string) BenchmarkCa
 	sni := ""
 	if spec.NeedsSNI {
 		sni = baseSNI
-	} else if tr == "tls-reverse" || tr == "wss-reverse" || tr == "wssmux" || tr == "quic-reverse" || tr == "quic" || tr == "l3-quic" {
+	} else if tr == "tls-reverse" || tr == "wss-reverse" || tr == "wssmux" || tr == "rtmps" || tr == "quic-reverse" || tr == "quic" || tr == "l3-quic" {
 		sni = transport.CleanCustomTLSSNI(baseSNI)
 	}
 	return BenchmarkCandidate{
@@ -266,7 +272,7 @@ func BuildBenchmarkCandidates(cmd *panel.ScanCommand, baseCfg *panel.RelayTunnel
 		spec := transport.GetTransportSpec(tr)
 		if spec.NeedsSNI {
 			// Reality / L3-SNI
-		} else if tr == "tls-reverse" || tr == "wss-reverse" || tr == "wssmux" || tr == "quic-reverse" || tr == "quic" || tr == "l3-quic" {
+		} else if tr == "tls-reverse" || tr == "wss-reverse" || tr == "wssmux" || tr == "rtmps" || tr == "quic-reverse" || tr == "quic" || tr == "l3-quic" {
 			sni = transport.CleanCustomTLSSNI(sni)
 		} else {
 			sni = ""

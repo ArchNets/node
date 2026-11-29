@@ -130,6 +130,7 @@ type Engine struct {
 	tcpListeners   []net.Listener
 	udpListeners  []*net.UDPConn
 	hdMatcher     *transport.HalfDuplexMatcher
+	stripeAsm     *transport.StripeAssembler
 	tlsServerCfg  *tls.Config
 	idlePoolMu      sync.Mutex
 	idlePool        []pooledStream
@@ -873,6 +874,8 @@ func (e *Engine) startCarrierListener(listenIP string) error {
 			uLn, uConn, err = transport.ListenGRECarrier(carrierAddr, e.cfg.Password, e.cfg.CarrierPort)
 		case "l3-dtls":
 			uLn, uConn, err = transport.ListenDTLSCarrier(carrierAddr, e.cfg.Password, e.cfg.CarrierPort, kcpCfg)
+		case "enet", "l3-enet":
+			uLn, uConn, err = transport.ListenENetCarrier(carrierAddr, e.cfg.Password, e.cfg.CarrierPort, kcpCfg)
 		case "l3-quic-v1":
 			uLn, uConn, err = transport.ListenQUICv1Carrier(carrierAddr, e.cfg.Password, e.cfg.CarrierPort, kcpCfg)
 		case "l3-rudp-fec":
@@ -1265,6 +1268,50 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 			return
 		}
 		carrierConn = inspectedConn
+
+	case "rtmp":
+		action, inspectedConn, err := transport.InspectRTMPTraffic(rawConn, nil, e.cfg.SNI, e.cfg.Password, hasUserFwd)
+		if err != nil || action != transport.ActionReverseCarrier {
+			if action == transport.ActionUserClient && inspectedConn != nil {
+				go routing.HandleEntryTCPClient(inspectedConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
+			}
+			return
+		}
+		carrierConn = inspectedConn
+
+	case "rtmps":
+		if e.tlsServerCfg == nil {
+			_ = rawConn.Close()
+			return
+		}
+		action, inspectedConn, err := transport.InspectRTMPTraffic(rawConn, e.tlsServerCfg, e.cfg.SNI, e.cfg.Password, hasUserFwd)
+		if err != nil || action != transport.ActionReverseCarrier {
+			if action == transport.ActionUserClient && inspectedConn != nil {
+				go routing.HandleEntryTCPClient(inspectedConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
+			}
+			return
+		}
+		carrierConn = inspectedConn
+
+	case "stripe":
+		if e.stripeAsm == nil {
+			e.mu.Lock()
+			if e.stripeAsm == nil {
+				e.stripeAsm = transport.NewStripeAssembler()
+			}
+			e.mu.Unlock()
+		}
+		action, sc, fwdConn, err := e.stripeAsm.AcceptLane(rawConn, e.cfg.Password, hasUserFwd)
+		if err != nil || action != transport.ActionReverseCarrier {
+			if action == transport.ActionUserClient && fwdConn != nil {
+				go routing.HandleEntryTCPClient(fwdConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
+			}
+			return
+		}
+		if sc == nil {
+			return // Waiting for remaining Stripe lanes of this session
+		}
+		carrierConn = sc
 
 	default: // "reverse-reality"
 		originAddr := e.cfg.OriginIP
@@ -2071,6 +2118,9 @@ func (e *Engine) dialCarrierStream() (net.Conn, error) {
 
 func (e *Engine) dialMuxCarrier() (net.Conn, error) {
 	idx := int((e.muxShardRR.Add(1) - 1) % carrierShardCount)
+	if e.cfg.Transport == "stripe" {
+		idx = 0 // Stripe already aggregates 4 parallel TCP lanes per session
+	}
 	e.muxShardMu[idx].Lock()
 	defer e.muxShardMu[idx].Unlock()
 
@@ -2163,6 +2213,8 @@ func (e *Engine) dialSingleCarrier() (net.Conn, error) {
 			return transport.DialGRECarrier(e.ctx, addr, e.cfg.Password, e.cfg.CarrierPort)
 		case "l3-dtls":
 			return transport.DialDTLSCarrier(e.ctx, addr, e.cfg.Password, e.cfg.CarrierPort, kcpCfg)
+		case "enet", "l3-enet":
+			return transport.DialENetCarrier(e.ctx, addr, e.cfg.Password, e.cfg.CarrierPort, kcpCfg)
 		case "l3-quic-v1":
 			return transport.DialQUICv1Carrier(e.ctx, addr, e.cfg.Password, e.cfg.CarrierPort, kcpCfg)
 		case "l3-rudp-fec":
@@ -2217,6 +2269,12 @@ func (e *Engine) dialSingleCarrier() (net.Conn, error) {
 		return transport.DialScrapCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
 	case "sudoku":
 		return transport.DialSudokuCarrier(rawDial, e.cfg.Password)
+	case "rtmp":
+		return transport.DialRTMPCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password)
+	case "rtmps":
+		return transport.DialRTMPCarrier(rawDial, true, e.cfg.SNI, e.cfg.Password)
+	case "stripe":
+		return transport.DialStripeCarrier(rawDial, e.cfg.Password, 4)
 	case "ws-reverse", "wsmux":
 		return transport.DialWSCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password, e.cfg.WSPath)
 	case "wss-reverse", "wssmux":

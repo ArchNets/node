@@ -238,6 +238,7 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 						target.Transport == "tls-reverse" ||
 						target.Transport == "wss-reverse" ||
 						target.Transport == "wssmux" ||
+						target.Transport == "rtmps" ||
 						target.Transport == "")
 					if isTLS {
 						effSNI := target.SNI
@@ -271,6 +272,7 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 						target.Transport == "tls-reverse" ||
 						target.Transport == "wss-reverse" ||
 						target.Transport == "wssmux" ||
+						target.Transport == "rtmps" ||
 						target.Transport == "")
 					if isTLS && (strings.EqualFold(target.SNI, sni) || (target.Transport != "reverse-reality" && strings.EqualFold(transport.CleanCustomTLSSNI(target.SNI), sni))) {
 						_ = conn.SetDeadline(time.Time{})
@@ -328,10 +330,22 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 			}
 		}
 
-		// 1. Check for Stealth carrier match
+		// 1. Check for Stealth / ConnectionStripe carrier match
 		for _, target := range snapshot {
-			if target.Handler != nil && target.Transport == "stealth" {
+			if target.Handler != nil && (target.Transport == "stealth" || target.Transport == "stripe") {
 				if transport.VerifyStealthInitiator(target.Password, fullCaptured) {
+					_ = conn.SetDeadline(time.Time{})
+					pConn := transport.NewPrefixConn(conn, fullCaptured)
+					target.Handler(pConn)
+					return
+				}
+			}
+		}
+
+		// 1d. Check for RTMP C0+C1 handshake match
+		if transport.VerifyRTMPInitiator(fullCaptured) {
+			for _, target := range snapshot {
+				if target.Handler != nil && target.Transport == "rtmp" {
 					_ = conn.SetDeadline(time.Time{})
 					pConn := transport.NewPrefixConn(conn, fullCaptured)
 					target.Handler(pConn)
