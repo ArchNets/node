@@ -306,16 +306,18 @@ func RunBandwidthProbe(claimStreamFn func(timeout time.Duration) (net.Conn, erro
 
 	var downloadBps int64
 	uploadBps, err := measureUploadBurst(claimStreamFn, stats, duration, durSec)
-	if err != nil {
+	if err != nil || uploadBps <= 0 {
 		time.Sleep(300 * time.Millisecond)
 		uploadBps, err = measureUploadBurst(claimStreamFn, stats, duration, durSec)
-		if err != nil && stats != nil {
+		if (err != nil || uploadBps <= 0) && stats != nil {
 			liveUp := stats.CurrentUploadBps.Load()
 			liveDown := stats.CurrentDownloadBps.Load()
-			if liveUp > 0 || liveDown > 0 {
+			if liveUp > 0 {
 				uploadBps = liveUp
-				downloadBps = liveDown
 				err = nil
+			}
+			if liveDown > 0 && downloadBps == 0 && err == nil {
+				downloadBps = liveDown
 			}
 		}
 		if err != nil {
@@ -537,6 +539,9 @@ func measureUploadBurst(claimStreamFn func(timeout time.Duration) (net.Conn, err
 	}
 
 	sentBytes := totalBytes.Load()
+	if sentBytes <= 0 {
+		return 0, fmt.Errorf("upload probe stream closed before warmup completed")
+	}
 	measureDur := duration - warmup
 	if measureDur <= 0 {
 		measureDur = duration
