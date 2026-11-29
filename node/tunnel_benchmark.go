@@ -580,6 +580,17 @@ func (c *TunnelController) runTunnelBenchmarkSweep(ctx context.Context, t panel.
 		sandboxPort = cmd.TcpTestPort
 		customTestPort = cmd.TcpTestPort
 	}
+	livePort := 0
+	if t.RelayConfig != nil {
+		livePort = t.RelayConfig.CarrierPort
+		if livePort <= 0 {
+			livePort = 443
+		}
+	}
+	// Never collide with the active tunnel's own carrier port on SharedCarrier (Tier 1 Exit-IP routing would steal sandbox connections).
+	if customTestPort > 0 && sandboxPort == livePort {
+		sandboxPort++
+	}
 
 	acquireBenchmarkPortGuard(sandboxPort, customTestPort)
 	defer releaseBenchmarkPortGuard(sandboxPort, customTestPort)
