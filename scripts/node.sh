@@ -100,8 +100,46 @@ before_show_menu() {
     show_menu
 }
 
+run_remote_installer() {
+    local raw_url="https://raw.githubusercontent.com/archnets/node/master/scripts/install.sh"
+    local tmp_script
+    tmp_script=$(mktemp /tmp/archnets-install.XXXXXX.sh) || return 1
+
+    local fetched=false
+    if curl -fsSL --connect-timeout 8 --max-time 25 -o "$tmp_script" "$raw_url" 2>/dev/null && grep -q "install_node" "$tmp_script" 2>/dev/null; then
+        fetched=true
+    else
+        for ip in 185.199.109.133 185.199.110.133; do
+            if curl -fsSL --connect-timeout 8 --max-time 25 --resolve "raw.githubusercontent.com:443:${ip}" -o "$tmp_script" "$raw_url" 2>/dev/null && grep -q "install_node" "$tmp_script" 2>/dev/null; then
+                fetched=true
+                break
+            fi
+        done
+    fi
+
+    if [[ "$fetched" != true ]]; then
+        for mirror in "https://ghfast.top/" "https://ghproxy.net/" "https://mirror.ghproxy.com/"; do
+            if curl -fsSL --connect-timeout 10 --max-time 30 -o "$tmp_script" "${mirror}${raw_url}" 2>/dev/null && grep -q "install_node" "$tmp_script" 2>/dev/null; then
+                fetched=true
+                break
+            fi
+        done
+    fi
+
+    if [[ "$fetched" != true ]]; then
+        rm -f "$tmp_script"
+        echo -e "${red}Failed to download installer from GitHub or mirrors (check network/TLS).${plain}"
+        return 1
+    fi
+
+    bash "$tmp_script" "$@"
+    local rc=$?
+    rm -f "$tmp_script"
+    return $rc
+}
+
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/archnets/node/master/scripts/install.sh)
+    run_remote_installer
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -117,7 +155,7 @@ update() {
     else
         version=$2
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/archnets/node/master/scripts/install.sh) --update $version
+    run_remote_installer --update $version
     if [[ $? == 0 ]]; then
         echo -e "${green}Update complete. archnets has been restarted automatically. Use 'node log' to view logs.${plain}"
         exit
@@ -129,7 +167,7 @@ update() {
 }
 
 install_awg() {
-    bash <(curl -Ls https://raw.githubusercontent.com/archnets/node/master/scripts/install.sh) --install-awg
+    run_remote_installer --install-awg
     if [[ $# == 0 ]]; then
         before_show_menu
     fi

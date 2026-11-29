@@ -972,12 +972,19 @@ install_node() {
     install_logrotate
     ok "archnets ${version} installed and enabled at boot"
 
-    # Management CLI
-    if curl -fsL -o /usr/bin/node "$MGMT_SCRIPT_URL"; then
-        chmod +x /usr/bin/node
+    # Management CLI (direct -> clean Fastly IP -> GitHub mirrors)
+    local mgmt_tmp
+    mgmt_tmp=$(mktemp)
+    if curl -fsSL --connect-timeout 8 --max-time 20 -o "$mgmt_tmp" "$MGMT_SCRIPT_URL" 2>/dev/null && grep -q "show_menu" "$mgmt_tmp" 2>/dev/null; then
+        install -m 755 "$mgmt_tmp" /usr/bin/node
+    elif curl -fsSL --connect-timeout 8 --max-time 20 --resolve "raw.githubusercontent.com:443:185.199.109.133" -o "$mgmt_tmp" "$MGMT_SCRIPT_URL" 2>/dev/null && grep -q "show_menu" "$mgmt_tmp" 2>/dev/null; then
+        install -m 755 "$mgmt_tmp" /usr/bin/node
+    elif curl -fsSL --connect-timeout 10 --max-time 25 -o "$mgmt_tmp" "https://ghfast.top/${MGMT_SCRIPT_URL}" 2>/dev/null && grep -q "show_menu" "$mgmt_tmp" 2>/dev/null; then
+        install -m 755 "$mgmt_tmp" /usr/bin/node
     else
         warn "Failed to download management script from ${MGMT_SCRIPT_URL}"
     fi
+    rm -f "$mgmt_tmp"
 
     local first_install=false
     if [[ ! -f "${CONFIG_DIR}/config.yml" ]]; then
