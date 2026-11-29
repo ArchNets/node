@@ -23,7 +23,6 @@ var transportCatalog = []TransportSpec{
 	{ID: "sudoku", Label: "Sudoku (Printable ASCII Mask + Stealth)", IsMux: true},
 	{ID: "rtmp", Label: "RTMP (Live Video Stream + Stealth)", IsMux: true},
 	{ID: "rtmps", Label: "RTMPS (TLS 1.3 Live Video + Stealth)", IsMux: true, NeedsTLSServerCfg: true},
-	{ID: "stripe", Label: "ConnectionStripe (Multi-Flow TCP + Stealth)", IsMux: true},
 	{ID: "enet", Label: "ENet (Game UDP 1.3.18 + KCP)", IsPacket: true, IsMux: true},
 	{ID: "tcpmux", Label: "TCPMux (Multiplexed TCP)", IsMux: true},
 	{ID: "tcp", Label: "Raw TCP", DefaultHalfDuplex: true},

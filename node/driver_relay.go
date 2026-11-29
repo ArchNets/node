@@ -202,6 +202,8 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 	useHalfDuplex := true
 	useFisher := true
 	fisherConns := 3
+	useStripe := false
+	stripeConns := 4
 	minHeld := 8
 	var floatingIPs []string
 	enableProbe := true
@@ -243,6 +245,10 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		useFisher = rc.UseFisher
 		if rc.FisherConnections > 0 {
 			fisherConns = rc.FisherConnections
+		}
+		useStripe = rc.UseStripe
+		if rc.StripeConnections > 0 {
+			stripeConns = rc.StripeConnections
 		}
 		if rc.MinHeldConnections > 0 {
 			minHeld = rc.MinHeldConnections
@@ -378,6 +384,8 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		UseHalfDuplex:      useHalfDuplex,
 		UseFisher:          useFisher,
 		FisherConnections:  fisherConns,
+		UseStripe:          useStripe,
+		StripeConnections:  stripeConns,
 		MinHeldConnections: minHeld,
 		FloatingIPs:        floatingIPs,
 		EnableProbe:        enableProbe,
@@ -529,6 +537,8 @@ func carrierSettingsEqual(a, b relay.Config) bool {
 		a.UseHalfDuplex == b.UseHalfDuplex &&
 		a.UseFisher == b.UseFisher &&
 		a.FisherConnections == b.FisherConnections &&
+		a.UseStripe == b.UseStripe &&
+		a.StripeConnections == b.StripeConnections &&
 		a.MinHeldConnections == b.MinHeldConnections &&
 		stringSlicesEqual(a.FloatingIPs, b.FloatingIPs) &&
 		boolPtrEqual(a.TCPNoDelay, b.TCPNoDelay) &&

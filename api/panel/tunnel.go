@@ -50,10 +50,12 @@ type RelayTunnelConfig struct {
 	SNI                string   `json:"sni,omitempty"`        // Default: "shariati.tums.ac.ir"
 	OriginIP           string   `json:"origin_ip,omitempty"`  // Auto-resolved from KnownIranOriginIPs if empty
 	Password           string   `json:"password"`             // Shared secret
-	UseHalfDuplex      bool     `json:"use_halfduplex"`       // Default: true
-	UseFisher          bool     `json:"use_fisher"`           // Default: true
-	FisherConnections  int      `json:"fisher_connections"`   // Default: 3
-	MinHeldConnections int      `json:"min_held_connections"` // Default: 8
+	UseHalfDuplex      bool     `json:"use_halfduplex"`               // Default: true
+	UseFisher          bool     `json:"use_fisher"`                   // Default: true
+	FisherConnections  int      `json:"fisher_connections"`           // Default: 3
+	UseStripe          bool     `json:"use_stripe,omitempty"`         // Multi-flow ConnectionStripe modifier
+	StripeConnections  int      `json:"stripe_connections,omitempty"` // Parallel Stripe lanes (2-16, default 4)
+	MinHeldConnections int      `json:"min_held_connections"`         // Default: 8
 	FloatingIPs        []string `json:"floating_ips,omitempty"`
 	EntryOverrideIP    string   `json:"entry_override_ip,omitempty"`
 	ExitOverrideIP     string   `json:"exit_override_ip,omitempty"`

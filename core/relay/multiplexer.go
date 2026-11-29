@@ -330,9 +330,9 @@ func (d *CarrierPortDemuxer) dispatchConnection(conn net.Conn) {
 			}
 		}
 
-		// 1. Check for Stealth / ConnectionStripe carrier match
+		// 1. Check for Stealth carrier match
 		for _, target := range snapshot {
-			if target.Handler != nil && (target.Transport == "stealth" || target.Transport == "stripe") {
+			if target.Handler != nil && target.Transport == "stealth" {
 				if transport.VerifyStealthInitiator(target.Password, fullCaptured) {
 					_ = conn.SetDeadline(time.Time{})
 					pConn := transport.NewPrefixConn(conn, fullCaptured)

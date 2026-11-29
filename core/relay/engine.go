@@ -41,6 +41,8 @@ type Config struct {
 	UseHalfDuplex      bool   // Default: true
 	UseFisher          bool   // Default: true
 	FisherConnections  int    // Default: 3
+	UseStripe          bool   // Multi-flow ConnectionStripe modifier (stripes stream across N parallel connections)
+	StripeConnections  int    // Number of parallel Stripe lanes (2-16, default 4)
 	MinHeldConnections int    // Default: 8
 	FloatingIPs        []string
 	EnableProbe        bool
@@ -831,7 +833,7 @@ func (e *Engine) startCarrierListener(listenIP string) error {
 		e.tlsServerCfg = tlsCfg
 	}
 
-	if e.cfg.UseHalfDuplex && !e.isQuicTransport() && !e.isMuxTransport() {
+	if e.cfg.UseHalfDuplex && !e.cfg.UseStripe && !e.isQuicTransport() && !e.isMuxTransport() {
 		e.hdMatcher = transport.NewHalfDuplexMatcher()
 	}
 
@@ -1293,26 +1295,6 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 		}
 		carrierConn = inspectedConn
 
-	case "stripe":
-		if e.stripeAsm == nil {
-			e.mu.Lock()
-			if e.stripeAsm == nil {
-				e.stripeAsm = transport.NewStripeAssembler()
-			}
-			e.mu.Unlock()
-		}
-		action, sc, fwdConn, err := e.stripeAsm.AcceptLane(rawConn, e.cfg.Password, hasUserFwd)
-		if err != nil || action != transport.ActionReverseCarrier {
-			if action == transport.ActionUserClient && fwdConn != nil {
-				go routing.HandleEntryTCPClient(fwdConn, uint16(targetFwd), e.claimTrackedReverseStream, e.Stats)
-			}
-			return
-		}
-		if sc == nil {
-			return // Waiting for remaining Stripe lanes of this session
-		}
-		carrierConn = sc
-
 	default: // "reverse-reality"
 		originAddr := e.cfg.OriginIP
 		if originAddr == "" && e.cfg.SNI != "" {
@@ -1340,13 +1322,32 @@ func (e *Engine) handleIncomingCarrier(rawConn net.Conn) {
 		}
 	}
 
+	if e.cfg.UseStripe && !e.isPacketTransport() && !e.isQuicTransport() && !e.isL3DirectTUNMode() {
+		if e.stripeAsm == nil {
+			e.mu.Lock()
+			if e.stripeAsm == nil {
+				e.stripeAsm = transport.NewStripeAssembler()
+			}
+			e.mu.Unlock()
+		}
+		sc, err := e.stripeAsm.AcceptAuthenticatedLane(carrierConn)
+		if err != nil {
+			_ = carrierConn.Close()
+			return
+		}
+		if sc == nil {
+			return // Waiting for remaining Stripe lanes of this session
+		}
+		carrierConn = sc
+	}
+
 	if e.isMuxTransport() {
 		e.serveMuxSession(carrierConn)
 		return
 	}
 
 	var stream net.Conn
-	if e.cfg.UseHalfDuplex && e.hdMatcher != nil {
+	if e.cfg.UseHalfDuplex && !e.cfg.UseStripe && e.hdMatcher != nil {
 		hdConn, err := e.hdMatcher.AcceptHalf(carrierConn)
 		if err != nil || hdConn == nil {
 			return
@@ -2110,7 +2111,7 @@ func (e *Engine) dialCarrierStream() (net.Conn, error) {
 	if e.isMuxTransport() {
 		return e.dialMuxCarrier()
 	}
-	if e.cfg.UseHalfDuplex {
+	if e.cfg.UseHalfDuplex && !e.cfg.UseStripe {
 		return transport.DialHalfDuplexPair(e.dialSingleCarrier)
 	}
 	return e.dialSingleCarrier()
@@ -2118,8 +2119,8 @@ func (e *Engine) dialCarrierStream() (net.Conn, error) {
 
 func (e *Engine) dialMuxCarrier() (net.Conn, error) {
 	idx := int((e.muxShardRR.Add(1) - 1) % carrierShardCount)
-	if e.cfg.Transport == "stripe" {
-		idx = 0 // Stripe already aggregates 4 parallel TCP lanes per session
+	if e.cfg.UseStripe {
+		idx = 0 // Stripe already aggregates N parallel carrier connections per session
 	}
 	e.muxShardMu[idx].Lock()
 	defer e.muxShardMu[idx].Unlock()
@@ -2258,30 +2259,35 @@ func (e *Engine) dialSingleCarrier() (net.Conn, error) {
 		return dialTCP(e.ctx, 0)
 	}
 
-	switch e.cfg.Transport {
-	case "tls-reverse":
-		return transport.DialTLSReverseCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
-	case "tcp", "tcpmux", "l3-tcp":
-		return transport.DialTCPCarrier(rawDial, e.cfg.Password)
-	case "stealth":
-		return transport.DialStealthCarrier(rawDial, e.cfg.Password)
-	case "scrap":
-		return transport.DialScrapCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
-	case "sudoku":
-		return transport.DialSudokuCarrier(rawDial, e.cfg.Password)
-	case "rtmp":
-		return transport.DialRTMPCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password)
-	case "rtmps":
-		return transport.DialRTMPCarrier(rawDial, true, e.cfg.SNI, e.cfg.Password)
-	case "stripe":
-		return transport.DialStripeCarrier(rawDial, e.cfg.Password, 4)
-	case "ws-reverse", "wsmux":
-		return transport.DialWSCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password, e.cfg.WSPath)
-	case "wss-reverse", "wssmux":
-		return transport.DialWSCarrier(rawDial, true, e.cfg.SNI, e.cfg.Password, e.cfg.WSPath)
-	default:
-		return transport.DialRealityCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
+	dialBaseStream := func() (net.Conn, error) {
+		switch e.cfg.Transport {
+		case "tls-reverse":
+			return transport.DialTLSReverseCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
+		case "tcp", "tcpmux", "l3-tcp":
+			return transport.DialTCPCarrier(rawDial, e.cfg.Password)
+		case "stealth":
+			return transport.DialStealthCarrier(rawDial, e.cfg.Password)
+		case "scrap":
+			return transport.DialScrapCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
+		case "sudoku":
+			return transport.DialSudokuCarrier(rawDial, e.cfg.Password)
+		case "rtmp":
+			return transport.DialRTMPCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password)
+		case "rtmps":
+			return transport.DialRTMPCarrier(rawDial, true, e.cfg.SNI, e.cfg.Password)
+		case "ws-reverse", "wsmux":
+			return transport.DialWSCarrier(rawDial, false, e.cfg.SNI, e.cfg.Password, e.cfg.WSPath)
+		case "wss-reverse", "wssmux":
+			return transport.DialWSCarrier(rawDial, true, e.cfg.SNI, e.cfg.Password, e.cfg.WSPath)
+		default:
+			return transport.DialRealityCarrier(rawDial, e.cfg.SNI, e.cfg.Password)
+		}
 	}
+
+	if e.cfg.UseStripe && !e.isL3DirectTUNMode() {
+		return transport.DialStripeCarrier(dialBaseStream, e.cfg.StripeConnections)
+	}
+	return dialBaseStream()
 }
 
 func (e *Engine) targetDialIPs() []string {

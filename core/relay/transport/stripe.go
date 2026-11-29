@@ -277,8 +277,9 @@ func (s *StripeConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// DialStripeCarrier opens N parallel Stealth (Noise NNpsk0) connections and joins them into one StripeConn.
-func DialStripeCarrier(dialCtx CarrierDialer, password string, laneCount int) (net.Conn, error) {
+// DialStripeCarrier opens N parallel authenticated carrier connections via dialLaneFn
+// (such as Stealth, Reality, RTMP, Scrap, WS, etc.) and joins them into one ordered StripeConn.
+func DialStripeCarrier(dialLaneFn CarrierDialer, laneCount int) (net.Conn, error) {
 	if laneCount <= 0 {
 		laneCount = stripeDefaultLanes
 	}
@@ -298,7 +299,7 @@ func DialStripeCarrier(dialCtx CarrierDialer, password string, laneCount int) (n
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			c, err := DialStealthCarrier(dialCtx, password)
+			c, err := dialLaneFn()
 			if err != nil {
 				errCh <- err
 				return
@@ -365,21 +366,14 @@ func NewStripeAssembler() *StripeAssembler {
 	}
 }
 
-// AcceptLane inspects an incoming TCP connection with Stealth NNpsk0, reads its JOIN frame,
-// and returns (StripeConn, true, nil) once all N lanes of that session have joined.
-// If more lanes are still pending, it returns (nil, false, nil).
-func (a *StripeAssembler) AcceptLane(rawConn net.Conn, password string, hasUserForwarder bool) (InspectAction, *StripeConn, net.Conn, error) {
-	action, sConn, err := InspectStealthTraffic(rawConn, password, hasUserForwarder)
-	if err != nil || action != ActionReverseCarrier {
-		return action, nil, sConn, err
-	}
-
+// AcceptAuthenticatedLane reads the Stripe JOIN frame from an already-authenticated transport stream,
+// returning a unified *StripeConn once all N lanes of that session have joined (or nil, nil while pending).
+func (a *StripeAssembler) AcceptAuthenticatedLane(sConn net.Conn) (*StripeConn, error) {
 	_ = sConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	h, body, err := readStripeFrame(sConn)
 	_ = sConn.SetReadDeadline(time.Time{})
 	if err != nil || h.typ != stripeTypeJoin || len(body) != stripeJoinBodySize {
-		_ = sConn.Close()
-		return ActionDPIProbe, nil, nil, errors.New("stripe: invalid JOIN frame")
+		return nil, errors.New("stripe: invalid JOIN frame")
 	}
 
 	var sid [16]byte
@@ -387,8 +381,7 @@ func (a *StripeAssembler) AcceptLane(rawConn net.Conn, password string, hasUserF
 	laneIdx := int(binary.BigEndian.Uint16(body[16:18]))
 	laneCount := int(binary.BigEndian.Uint16(body[18:20]))
 	if laneCount <= 0 || laneCount > stripeMaxLanes || laneIdx < 0 || laneIdx >= laneCount {
-		_ = sConn.Close()
-		return ActionDPIProbe, nil, nil, errors.New("stripe: invalid lane geometry")
+		return nil, errors.New("stripe: invalid lane geometry")
 	}
 
 	a.mu.Lock()
@@ -421,8 +414,7 @@ func (a *StripeAssembler) AcceptLane(rawConn net.Conn, password string, hasUserF
 	sess.mu.Lock()
 	if sess.count != laneCount || sess.lanes[laneIdx] != nil {
 		sess.mu.Unlock()
-		_ = sConn.Close()
-		return ActionDPIProbe, nil, nil, errors.New("stripe: duplicate or mismatched lane")
+		return nil, errors.New("stripe: duplicate or mismatched lane")
 	}
 	sess.lanes[laneIdx] = sConn
 	sess.joined++
@@ -434,7 +426,7 @@ func (a *StripeAssembler) AcceptLane(rawConn net.Conn, password string, hasUserF
 	sess.mu.Unlock()
 
 	if !complete {
-		return ActionReverseCarrier, nil, nil, nil
+		return nil, nil
 	}
 
 	a.mu.Lock()
@@ -450,9 +442,9 @@ func (a *StripeAssembler) AcceptLane(rawConn net.Conn, password string, hasUserF
 		for _, c := range readyLanes {
 			_ = c.Close()
 		}
-		return ActionDPIProbe, nil, nil, err
+		return nil, err
 	}
 	_ = readyLanes[0].SetWriteDeadline(time.Time{})
 
-	return ActionReverseCarrier, newStripeConn(readyLanes), nil, nil
+	return newStripeConn(readyLanes), nil
 }

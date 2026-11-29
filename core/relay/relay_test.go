@@ -3002,8 +3002,22 @@ func TestSharedCarrierFallbackUserForwarder(t *testing.T) {
 }
 
 func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
-	for _, tr := range []string{"scrap", "sudoku", "rtmp", "rtmps", "stripe", "enet"} {
-		t.Run(tr, func(t *testing.T) {
+	cases := []struct {
+		name      string
+		transport string
+		useStripe bool
+	}{
+		{name: "scrap", transport: "scrap"},
+		{name: "sudoku", transport: "sudoku"},
+		{name: "rtmp", transport: "rtmp"},
+		{name: "rtmps", transport: "rtmps"},
+		{name: "enet", transport: "enet"},
+		{name: "rtmp_striped_4x", transport: "rtmp", useStripe: true},
+		{name: "stealth_striped_4x", transport: "stealth", useStripe: true},
+	}
+	for _, tc := range cases {
+		tr := tc.transport
+		t.Run(tc.name, func(t *testing.T) {
 			// Pick 3 free ports: target echo service, entry forwarder, carrier port
 			allocPort := func() int {
 				ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -3050,13 +3064,15 @@ func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
 				Password:           pw,
 				SNI:                "api.example.com",
 				CertMode:           certMode,
+				UseStripe:          tc.useStripe,
+				StripeConnections:  4,
 				MinHeldConnections: 2,
 				Forwarders: []routing.ForwarderRule{
 					{Protocol: "tcp", ListenIP: "127.0.0.1", ListenPort: fwdPort, TargetIP: "127.0.0.1", TargetPort: echoPort},
 				},
 			})
 			if err := entryEng.Start(); err != nil {
-				t.Fatalf("entryEng.Start (%s): %v", tr, err)
+				t.Fatalf("entryEng.Start (%s): %v", tc.name, err)
 			}
 			defer entryEng.Close()
 
@@ -3070,6 +3086,8 @@ func TestRelayScrapAndSudokuEndToEnd(t *testing.T) {
 				TargetIP:           "127.0.0.1",
 				Password:           pw,
 				SNI:                "api.example.com",
+				UseStripe:          tc.useStripe,
+				StripeConnections:  4,
 				MinHeldConnections: 2,
 			})
 			if err := exitEng.Start(); err != nil {

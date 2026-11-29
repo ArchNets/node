@@ -170,8 +170,16 @@ func TestConnectionStripeOrderedReassembly(t *testing.T) {
 				return
 			}
 			go func(c net.Conn) {
-				action, sc, _, _ := assembler.AcceptLane(c, password, false)
-				if action == ActionReverseCarrier && sc != nil {
+				action, sConn, err := InspectStealthTraffic(c, password, false)
+				if err != nil || action != ActionReverseCarrier {
+					return
+				}
+				sc, err := assembler.AcceptAuthenticatedLane(sConn)
+				if err != nil {
+					_ = sConn.Close()
+					return
+				}
+				if sc != nil {
 					readyConnCh <- sc
 				}
 			}(raw)
@@ -179,8 +187,10 @@ func TestConnectionStripeOrderedReassembly(t *testing.T) {
 	}()
 
 	cConn, err := DialStripeCarrier(func() (net.Conn, error) {
-		return net.Dial("tcp", ln.Addr().String())
-	}, password, 4)
+		return DialStealthCarrier(func() (net.Conn, error) {
+			return net.Dial("tcp", ln.Addr().String())
+		}, password)
+	}, 4)
 	if err != nil {
 		t.Fatalf("DialStripeCarrier failed: %v", err)
 	}
