@@ -615,8 +615,8 @@ func (c *TunnelController) runTunnelBenchmarkSweep(ctx context.Context, t panel.
 			coordReader = bufio.NewReader(coordConn)
 			exitCheckedIn = true
 			c.logger.WithField("remote", conn.RemoteAddr().String()).Info("[Benchmark] Exit node connected to 1-by-1 lockstep coordinator")
-		case <-time.After(50 * time.Second):
-			c.logger.Warn("[Benchmark] Exit coordinator did not connect within 50s; proceeding with candidate evaluation")
+		case <-time.After(10 * time.Second):
+			c.logger.Warn("[Benchmark] Exit coordinator did not connect within 10s; proceeding with candidate evaluation")
 		}
 	}
 	defer func() {
@@ -776,7 +776,34 @@ func (c *TunnelController) evaluateCandidate(
 		}
 	}
 
-	sandboxEngine := relay.NewEngine(relay.Config{
+	// ─── Fast-path for Active Config / Current scan mode ───────────────────
+	// If benchmarking the currently running tunnel configuration, probe the
+	// live, already-warm relay engine directly. This gives instant, authentic
+	// speed test results without creating conflicting sandbox listeners on port 58444
+	// (critical for raw IP / ICMP transports where raw sockets intercept host packets).
+	var sample *telemetry.BandwidthSample
+	var sandboxEngine *relay.Engine
+	if strings.Contains(cand.MethodLabel, "(Active Config)") && c.relayDriver != nil {
+		if liveEng := c.relayDriver.GetEngine(t.Id); liveEng != nil && liveEng.IsAlive() {
+			c.logger.WithFields(log.Fields{
+				"tunnel_id": t.Id,
+				"transport": cand.Transport,
+			}).Info("[Benchmark] Probing live active relay engine directly")
+
+			waitWarm := time.Now().Add(4 * time.Second)
+			for time.Now().Before(waitWarm) && liveEng.Stats.PoolIdleConnections.Load() == 0 {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if liveEng.Stats.PoolIdleConnections.Load() > 0 {
+				sample, _ = telemetry.RunBandwidthProbe(liveEng.ClaimReverseStream, liveEng.Stats, 2500*time.Millisecond)
+			}
+			if sample != nil {
+				goto computeResult
+			}
+		}
+	}
+
+	sandboxEngine = relay.NewEngine(relay.Config{
 		TunnelID:           t.Id*1000 + cand.Index,
 		Role:               "entry",
 		Direction:          direction,
@@ -799,7 +826,6 @@ func (c *TunnelController) evaluateCandidate(
 		Logger:             c.logger,
 	})
 
-	var sample *telemetry.BandwidthSample
 	if err := sandboxEngine.Start(); err == nil {
 		if requestExitCandidate != nil {
 			requestExitCandidate(cand.Index)
@@ -842,6 +868,7 @@ func (c *TunnelController) evaluateCandidate(
 		}).Warn("[Benchmark] Candidate sandbox engine failed to start")
 	}
 
+computeResult:
 	displaySNI := cand.SNI
 
 	if sample == nil {
@@ -1076,7 +1103,7 @@ func (c *TunnelController) handleExitScanCommand(t panel.TunnelInfo) {
 		// Connect to Entry's 1-by-1 Lockstep Coordinator on entryIP:sandboxPort
 		coordAddr := net.JoinHostPort(entryIP, strconv.Itoa(sandboxPort))
 		var coordConn net.Conn
-		dialDeadline := time.Now().Add(45 * time.Second)
+		dialDeadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(dialDeadline) {
 			select {
 			case <-ctx.Done():
@@ -1084,14 +1111,14 @@ func (c *TunnelController) handleExitScanCommand(t panel.TunnelInfo) {
 			default:
 			}
 			rawDial := func() (net.Conn, error) {
-				return transport.DialTCPContext(ctx, coordAddr, 3*time.Second)
+				return transport.DialTCPContext(ctx, coordAddr, 2*time.Second)
 			}
 			conn, dErr := transport.DialTCPCarrier(rawDial, password)
 			if dErr == nil {
 				coordConn = conn
 				break
 			}
-			time.Sleep(400 * time.Millisecond)
+			time.Sleep(300 * time.Millisecond)
 		}
 
 		if coordConn != nil {

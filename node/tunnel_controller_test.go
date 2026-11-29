@@ -294,6 +294,62 @@ func TestBenchmarkSequentialCandidates(t *testing.T) {
 			item.LatencyMs, item.PacketLoss)
 	}
 
+	// Test fast-path for (Active Config) probing live engine directly
+	livePort := 47009
+	liveEntryEng := relay.NewEngine(relay.Config{
+		TunnelID:           tunInfo.Id,
+		Role:               "entry",
+		Transport:          "tcp",
+		CarrierPort:        livePort,
+		ListenIP:           "127.0.0.1",
+		Password:           tunInfo.RelayConfig.Password,
+		MinHeldConnections: 2,
+	})
+	if err := liveEntryEng.Start(); err != nil {
+		t.Fatalf("failed to start live entry engine: %v", err)
+	}
+	defer liveEntryEng.Close()
+
+	liveExitEng := relay.NewEngine(relay.Config{
+		TunnelID:           tunInfo.Id,
+		Role:               "exit",
+		Transport:          "tcp",
+		CarrierPort:        livePort,
+		ListenIP:           "127.0.0.1",
+		EntryServerIP:      "127.0.0.1",
+		TargetIP:           "127.0.0.1",
+		Password:           tunInfo.RelayConfig.Password,
+		MinHeldConnections: 2,
+	})
+	if err := liveExitEng.Start(); err != nil {
+		t.Fatalf("failed to start live exit engine: %v", err)
+	}
+	defer liveExitEng.Close()
+
+	// Wait for reverse pool connection
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && liveEntryEng.Stats.PoolIdleConnections.Load() == 0 {
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	tc.relayDriver = NewRelayDriver(tc.logger)
+	tc.relayDriver.engines[tunInfo.Id] = liveEntryEng
+
+	liveCand := BenchmarkCandidate{
+		Index:       1,
+		Transport:   "tcp",
+		MethodLabel: "Reverse • Raw TCP (Active Config)",
+		Direction:   "reverse",
+	}
+	activeItem := tc.evaluateCandidate(ctx, tunInfo, liveCand, 0, tunInfo.RelayConfig.Password, 5*time.Second, nil)
+	if activeItem == nil || activeItem.Status != "ok" {
+		t.Fatalf("expected active config live probe to succeed, got: %+v", activeItem)
+	}
+	t.Logf("✓ Active Config live probe succeeded: Up=%.2f Mbps, Down=%.2f Mbps, RTT=%dms, Score=%.1f",
+		float64(activeItem.UploadSpeed)*8/1000000,
+		float64(activeItem.DownloadSpeed)*8/1000000,
+		activeItem.LatencyMs, activeItem.Score)
+
 	activeEngMu.Lock()
 	if exitActiveEng != nil {
 		_ = exitActiveEng.Close()
