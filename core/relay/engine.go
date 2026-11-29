@@ -729,28 +729,47 @@ func (e *Engine) startL3RawPump() error {
 			}
 			if n <= 1 {
 				// Keepalive packet (used to punch NAT holes and learn peer address)
-				if from != nil && (e.cfg.Role == "entry" || e.l3PeerAddr.Load() == nil) {
-					switch a := from.(type) {
-					case *net.UDPAddr:
-						e.l3PeerAddr.Store(a)
-					}
-				}
+				e.maybeStoreL3PeerAddr(from)
 				continue
 			}
 			if e.l3TunDev != nil {
 				if err := e.l3TunDev.InjectWirePacket(buf[:n]); err == nil {
 					e.Stats.AddDownload(int64(n))
-					if from != nil && (e.cfg.Role == "entry" || e.l3PeerAddr.Load() == nil) {
-						switch a := from.(type) {
-						case *net.UDPAddr:
-							e.l3PeerAddr.Store(a)
-						}
-					}
+					e.maybeStoreL3PeerAddr(from)
 				}
 			}
 		}
 	}()
 	return nil
+}
+
+func (e *Engine) maybeStoreL3PeerAddr(from net.Addr) {
+	if from == nil || (e.cfg.Role != "entry" && e.l3PeerAddr.Load() != nil) {
+		return
+	}
+	switch a := from.(type) {
+	case *net.UDPAddr:
+		if a != nil && a.IP != nil {
+			e.l3PeerAddr.Store(a)
+		}
+	case *net.IPAddr:
+		if a != nil && a.IP != nil {
+			e.l3PeerAddr.Store(&net.UDPAddr{IP: a.IP, Port: e.cfg.CarrierPort})
+		}
+	default:
+		s := from.String()
+		if host, portStr, err := net.SplitHostPort(s); err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				p := e.cfg.CarrierPort
+				if parsedPort, pErr := strconv.Atoi(portStr); pErr == nil && parsedPort > 0 {
+					p = parsedPort
+				}
+				e.l3PeerAddr.Store(&net.UDPAddr{IP: ip, Port: p})
+			}
+		} else if ip := net.ParseIP(s); ip != nil {
+			e.l3PeerAddr.Store(&net.UDPAddr{IP: ip, Port: e.cfg.CarrierPort})
+		}
+	}
 }
 
 func (e *Engine) l3PrivatePort() int {
