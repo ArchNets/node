@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -153,8 +154,43 @@ func hasOutboundWithTag(list []*core.OutboundHandlerConfig, tag string) bool {
 }
 
 type WireguardOutbound struct {
-	Config   *core.OutboundHandlerConfig
-	Outbound panel.Outbound
+	Config       *core.OutboundHandlerConfig
+	Outbound     panel.Outbound
+	KernelHandle *KernelWGHandle
+}
+
+func hasNonZeroReserved(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if v, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && v != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isCloudflareWarpOutbound(ob panel.Outbound) bool {
+	if hasNonZeroReserved(ob.WireguardReserved) {
+		return true
+	}
+	ep := strings.ToLower(strings.TrimSpace(ob.WireguardPeerEndpoint))
+	host := ep
+	if h, _, err := net.SplitHostPort(ep); err == nil {
+		host = h
+	}
+	if strings.Contains(host, "cloudflareclient.com") ||
+		strings.HasPrefix(host, "162.159.") ||
+		strings.HasPrefix(host, "188.114.") {
+		return true
+	}
+	nameLower := strings.ToLower(ob.Name)
+	return strings.Contains(nameLower, "warp")
 }
 
 func BuildWireguardOutboundJSON(outbounditem panel.Outbound, endpoint string) (map[string]interface{}, error) {
@@ -225,9 +261,15 @@ func BuildWireguardOutboundJSON(outbounditem panel.Outbound, endpoint string) (m
 		}
 	}
 
-	// Force gVisor userspace TUN to avoid kernel TUN failures on VPSes
-	// without /dev/net/tun, and to prevent sysctl side effects
-	// (rp_filter=0 globally) that kernel TUN would cause.
+	// Force gVisor userspace TUN when kernel WireGuard is unavailable or WARP reserved bytes are needed.
+	// Configure bounded workers so userspace WireGuard utilizes multi-core without excessive goroutines.
+	workers := runtime.NumCPU()
+	if workers < 1 {
+		workers = 1
+	} else if workers > 4 {
+		workers = 4
+	}
+	jsonsettings["workers"] = workers
 	jsonsettings["noKernelTun"] = true
 
 	return jsonsettings, nil
@@ -591,21 +633,31 @@ func GetCustomConfig(serverconfig *panel.ServerConfigResponse) (*dns.Config, []*
 					}
 				}
 
-				custom_outbound, err := BuildWireguardOutbound(outbounditem, endpoint)
-				if err != nil {
-					log.WithFields(log.Fields{
-						"name": outbounditem.Name,
-						"err":  err,
-					}).Warn("Failed to build WireGuard outbound, skipping")
+				if hasOutboundWithTag(coreOutboundConfig, outbounditem.Name) {
 					continue
 				}
 
-				if hasOutboundWithTag(coreOutboundConfig, custom_outbound.Tag) {
-					continue
+				var custom_outbound *core.OutboundHandlerConfig
+				var kernelHandle *KernelWGHandle
+				if kCfg, kHandle, kErr := tryBuildKernelWireguardOutbound(len(wgOutbounds), outbounditem, endpoint); kErr == nil {
+					custom_outbound = kCfg
+					kernelHandle = kHandle
+				} else {
+					var err error
+					custom_outbound, err = BuildWireguardOutbound(outbounditem, endpoint)
+					if err != nil {
+						log.WithFields(log.Fields{
+							"name": outbounditem.Name,
+							"err":  err,
+						}).Warn("Failed to build WireGuard outbound, skipping")
+						continue
+					}
 				}
+
 				wgOutbounds[outbounditem.Name] = &WireguardOutbound{
-					Config:   custom_outbound,
-					Outbound: outbounditem,
+					Config:       custom_outbound,
+					Outbound:     outbounditem,
+					KernelHandle: kernelHandle,
 				}
 				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
 				continue

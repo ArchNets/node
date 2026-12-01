@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	splicePipeCapacity = 256 * 1024 // 256 KiB pipe capacity for zero-copy kernel transfers
-	maxSplicePipePool  = 256        // Bounded pool caps open pipe FDs (512 max) and kernel slab usage (~64 MiB max)
+	splicePipeCapacity = 64 * 1024 // 64 KiB pipe capacity balances zero-copy throughput with low kernel slab usage under 5k+ concurrent pipes
+	maxSplicePipePool  = 256       // Bounded pool caps open pipe FDs (512 max) and kernel slab usage (~16 MiB max)
 )
 
 type splicePipe struct {

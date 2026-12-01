@@ -56,6 +56,7 @@ type XrayCore struct {
 	wgHandlerMissing            map[string]bool
 	wgEscalationCount           map[string]int
 	wgRecovering                map[string]bool
+	wgNextProbeAt               map[string]time.Time
 	wgWatchdogPeriodic          *task.Task
 	wgWatchdogGroup             sync.WaitGroup
 	watchdogCtx                 context.Context
@@ -83,6 +84,7 @@ func New(config *conf.Conf, client *panel.ClientV2) *XrayCore {
 		wgHandlerMissing:  make(map[string]bool),
 		wgEscalationCount: make(map[string]int),
 		wgRecovering:      make(map[string]bool),
+		wgNextProbeAt:     make(map[string]time.Time),
 	}
 	return core
 }
@@ -192,6 +194,9 @@ func (v *XrayCore) initWatchdog(wgOutbounds map[string]*WireguardOutbound) {
 	if v.wgRecovering == nil {
 		v.wgRecovering = make(map[string]bool)
 	}
+	if v.wgNextProbeAt == nil {
+		v.wgNextProbeAt = make(map[string]time.Time)
+	}
 
 	if v.wgWatchdogPeriodic != nil {
 		v.wgWatchdogPeriodic.Close()
@@ -218,10 +223,16 @@ func (v *XrayCore) Close() error {
 		v.serverConfigMonitorPeriodic.Close()
 	}
 
+	var kernelHandles []*KernelWGHandle
 	v.wgMutex.Lock()
 	if v.wgWatchdogPeriodic != nil {
 		v.wgWatchdogPeriodic.Close()
 		v.wgWatchdogPeriodic = nil
+	}
+	for _, ob := range v.wgOutbounds {
+		if ob != nil && ob.KernelHandle != nil {
+			kernelHandles = append(kernelHandles, ob.KernelHandle)
+		}
 	}
 	v.wgMutex.Unlock()
 	v.wgWatchdogGroup.Wait()
@@ -229,13 +240,14 @@ func (v *XrayCore) Close() error {
 	v.ihm = nil
 	v.ohm = nil
 	v.dispatcher = nil
+	var closeErr error
 	if v.Server != nil {
-		err := v.Server.Close()
-		if err != nil {
-			return err
-		}
+		closeErr = v.Server.Close()
 	}
-	return nil
+	for _, kh := range kernelHandles {
+		_ = kh.Close()
+	}
+	return closeErr
 }
 
 func ensureLogDir(path string) {

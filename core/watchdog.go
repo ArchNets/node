@@ -345,6 +345,13 @@ func (c *XrayCore) probeAndRecoverOutbound(tag string, config *WireguardOutbound
 	if c.wgEndpointIndex == nil {
 		c.wgEndpointIndex = make(map[string]int)
 	}
+	if c.wgNextProbeAt == nil {
+		c.wgNextProbeAt = make(map[string]time.Time)
+	}
+	if nextAt, hasBackoff := c.wgNextProbeAt[tag]; hasBackoff && time.Now().Before(nextAt) {
+		c.wgMutex.Unlock()
+		return
+	}
 	isMissing := c.wgHandlerMissing[tag]
 	c.wgMutex.Unlock()
 
@@ -365,7 +372,7 @@ func (c *XrayCore) probeAndRecoverOutbound(tag string, config *WireguardOutbound
 
 	if probeErr == nil {
 		c.wgMutex.Lock()
-		if c.wgFailures[tag] > 0 {
+		if c.wgFailures[tag] > 0 || c.wgEscalationCount[tag] > 0 {
 			log.WithFields(log.Fields{
 				"tag":          tag,
 				"old_failures": c.wgFailures[tag],
@@ -373,6 +380,7 @@ func (c *XrayCore) probeAndRecoverOutbound(tag string, config *WireguardOutbound
 			c.wgFailures[tag] = 0
 		}
 		c.wgEscalationCount[tag] = 0
+		delete(c.wgNextProbeAt, tag)
 		c.wgMutex.Unlock()
 		return
 	}
@@ -398,13 +406,48 @@ func (c *XrayCore) probeAndRecoverOutbound(tag string, config *WireguardOutbound
 	c.wgMutex.Lock()
 	c.wgFailures[tag] = 0
 	origEndpoint := config.Outbound.WireguardPeerEndpoint
-	newEndpoint := c.getNextEndpoint(tag, origEndpoint)
+	isWarp := isCloudflareWarpOutbound(config.Outbound)
+	newEndpoint := origEndpoint
+	if isWarp {
+		newEndpoint = c.getNextEndpoint(tag, origEndpoint)
+	}
+	c.wgEscalationCount[tag]++
+	failStreak := c.wgEscalationCount[tag]
+	// Exponential backoff for dead/offline peers so a down third-party WireGuard peer
+	// never triggers continuous Xray core reloads across active users: 40s, 80s, 160s, max 10m.
+	backoff := 20 * time.Second
+	for i := 1; i < failStreak && backoff < 10*time.Minute; i++ {
+		backoff *= 2
+	}
+	if backoff > 10*time.Minute {
+		backoff = 10 * time.Minute
+	}
+	c.wgNextProbeAt[tag] = time.Now().Add(backoff)
 	c.wgMutex.Unlock()
+
+	// Fast path: Kernel WireGuard outbound updates peer endpoint in-place via wgctrl without touching Xray.
+	if config.KernelHandle != nil && !isMissing {
+		log.WithFields(log.Fields{
+			"tag":          tag,
+			"new_endpoint": newEndpoint,
+			"is_warp":      isWarp,
+			"backoff":      backoff.String(),
+		}).Info("Refreshing kernel WireGuard outbound endpoint in-place")
+		if err := config.KernelHandle.UpdateEndpoint(newEndpoint); err != nil {
+			log.WithFields(log.Fields{
+				"tag": tag,
+				"err": err,
+			}).Warn("Failed to refresh kernel WireGuard endpoint")
+		}
+		return
+	}
 
 	log.WithFields(log.Fields{
 		"tag":          tag,
 		"new_endpoint": newEndpoint,
-	}).Info("Rebuilding WireGuard config with rotated endpoint")
+		"is_warp":      isWarp,
+		"backoff":      backoff.String(),
+	}).Info("Rebuilding WireGuard outbound")
 
 	newConfig, err := BuildWireguardOutbound(config.Outbound, newEndpoint)
 	if err != nil {
@@ -474,7 +517,7 @@ func (c *XrayCore) probeAndRecoverOutbound(tag string, config *WireguardOutbound
 	c.wgMutex.Unlock()
 	log.WithField("tag", tag).Info("Successfully recreated wireguard outbound handler")
 
-	// Post-rebuild verification probe
+	// Post-rebuild verification probe (never escalate a remote peer failure to full core reload)
 	verifyCtx, verifyCancel := context.WithTimeout(c.watchdogCtx, 10*time.Second)
 	verifyErr := c.testWireguardConnection(verifyCtx, tag)
 	verifyCancel()
@@ -485,22 +528,15 @@ func (c *XrayCore) probeAndRecoverOutbound(tag string, config *WireguardOutbound
 
 	if verifyErr != nil {
 		log.WithFields(log.Fields{
-			"tag": tag,
-			"err": verifyErr,
-		}).Warn("Immediate verification probe after WireGuard rebuild failed")
-
-		c.wgMutex.Lock()
-		c.wgEscalationCount[tag]++
-		escalations := c.wgEscalationCount[tag]
-		c.wgMutex.Unlock()
-
-		if escalations >= 3 {
-			c.escalateToReload(tag, escalations)
-		}
+			"tag":     tag,
+			"err":     verifyErr,
+			"backoff": backoff.String(),
+		}).Warn("Immediate verification probe after WireGuard rebuild failed; backing off without reloading core")
 	} else {
 		log.WithField("tag", tag).Info("Immediate verification probe after WireGuard rebuild succeeded")
 		c.wgMutex.Lock()
 		c.wgEscalationCount[tag] = 0
+		delete(c.wgNextProbeAt, tag)
 		c.wgMutex.Unlock()
 	}
 }
