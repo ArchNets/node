@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/archnets/node/common/counter"
+	"github.com/archnets/node/common/format"
 	"github.com/archnets/node/common/rate"
 	"github.com/archnets/node/limiter"
 
@@ -318,6 +319,20 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network, de
 			Counter: downcounter,
 			Writer:  outboundLink.Writer,
 		}
+	} else if sessionInbound != nil && sessionInbound.Source.IsValid() && sessionInbound.Source.Address.Family().IsIP() {
+		if tu, found := resolveUser("", sessionInbound.Source.Address.IP().String()); found && tu.Tag != "" && tu.UUID != "" {
+			if tLimit, lErr := limiter.GetLimiter(tu.Tag); lErr == nil && tLimit != nil {
+				effIP := tu.ClientIP
+				if effIP == "" {
+					effIP = sessionInbound.Source.Address.IP().String()
+				}
+				if w, _ := tLimit.CheckLimitWithDestination(format.UserTag(tu.Tag, tu.UUID), effIP, destination.Address.String(), false); w != nil {
+					sessionInbound.CanSpliceCopy = 3
+					inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, w)
+					outboundLink.Writer = rate.NewRateLimitWriter(outboundLink.Writer, w)
+				}
+			}
+		}
 	}
 
 	return inboundLink, outboundLink, limit, nil
@@ -513,6 +528,19 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		outbound.Writer = &dispatcher.SizeStatWriter{
 			Counter: downcounter,
 			Writer:  outbound.Writer,
+		}
+	} else if sessionInbound != nil && sessionInbound.Source.IsValid() && sessionInbound.Source.Address.Family().IsIP() {
+		if tu, found := resolveUser("", sessionInbound.Source.Address.IP().String()); found && tu.Tag != "" && tu.UUID != "" {
+			if tLimit, lErr := limiter.GetLimiter(tu.Tag); lErr == nil && tLimit != nil {
+				effIP := tu.ClientIP
+				if effIP == "" {
+					effIP = sessionInbound.Source.Address.IP().String()
+				}
+				if w, _ := tLimit.CheckLimitWithDestination(format.UserTag(tu.Tag, tu.UUID), effIP, destination.Address.String(), false); w != nil {
+					sessionInbound.CanSpliceCopy = 3
+					outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
+				}
+			}
 		}
 	}
 

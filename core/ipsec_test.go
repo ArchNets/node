@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/archnets/node/api/panel"
+	"github.com/archnets/node/core/relay/routing"
 )
 
 func TestIPsecProcessSasStats_ActiveThreshold(t *testing.T) {
@@ -140,7 +141,7 @@ func TestIPsecSplitLeafAndChainPEM_And_Config(t *testing.T) {
     out 093d975b,  44120 bytes,   112 packets,     0s ago
 `
 	realSAs := parseSwanctlSasText(realSwanctl)
-	if len(realSAs) != 1 || realSAs[0].Username != "user_405aa312" || realSAs[0].SAId != "4" || realSAs[0].InBytes != 19952 || realSAs[0].OutBytes != 44120 {
+	if len(realSAs) != 1 || realSAs[0].Username != "user_405aa312" || realSAs[0].SAId != "4" || realSAs[0].RemotePort != 55181 || realSAs[0].VirtualIP != "10.10.0.1" || realSAs[0].InBytes != 19952 || realSAs[0].OutBytes != 44120 {
 		t.Fatalf("unexpected parsed real swanctl SA: %+v", realSAs)
 	}
 
@@ -200,4 +201,66 @@ func TestIPsecSplitLeafAndChainPEM_And_Config(t *testing.T) {
 	if !strings.Contains(l2, "LEAFDATA") || !strings.Contains(ch2, "INTERMEDIATEDATA") {
 		t.Fatalf("expected disk cert split to preserve leaf and chain, got leaf=%q chain=%q", l2, ch2)
 	}
+}
+
+func TestIPsecRealIP_TunnelRegistry_MultiSession_And_GlobalAliveLimit(t *testing.T) {
+	routing.RegisterRelayClientEndpoint(55181, "5.112.10.20")
+	routing.RegisterRelayClientEndpoint(55182, "89.199.10.30")
+	defer routing.UnregisterRelayClientEndpoint(55181)
+	defer routing.UnregisterRelayClientEndpoint(55182)
+
+	c := NewIPsecCore(IPsecConfig{Tag: "ipsec-8-500", LimiterTag: "ipsec-8-500"})
+	u := &IPsecUser{UID: 42, UUID: "uuid-42", Username: "user_42", DeviceLimit: 2}
+	c.users[42] = u
+	c.usersByName["user_42"] = u
+
+	// Two sessions arriving via 127.0.0.1 tunnel forwarder with different ephemeral ports
+	excess := c.processSasStats([]parsedSA{
+		{SAKey: "ipsec-8-500:#1", SAId: "1", Username: "user_42", RemoteIP: "127.0.0.1", RemotePort: 55181, VirtualIP: "10.12.0.11", InBytes: 5000, OutBytes: 10000},
+		{SAKey: "ipsec-8-500:#2", SAId: "2", Username: "user_42", RemoteIP: "127.0.0.1", RemotePort: 55182, VirtualIP: "10.12.0.12", InBytes: 6000, OutBytes: 12000},
+	})
+	if len(excess) != 0 {
+		t.Fatalf("expected 0 excess for DeviceLimit=2 with 2 sessions, got %+v", excess)
+	}
+
+	// Both devices must report their REAL resolved Iran IPs (not collapsed into one 127.0.0.1)
+	online := c.GetOnlineUsers()
+	if len(online) != 2 {
+		t.Fatalf("expected 2 distinct online device entries, got %+v", online)
+	}
+	ips := map[string]bool{online[0].IP: true, online[1].IP: true}
+	if !ips["5.112.10.20"] || !ips["89.199.10.30"] {
+		t.Fatalf("expected real resolved IPs 5.112.10.20 & 89.199.10.30, got %+v", online)
+	}
+
+	// Both virtual IPs must be registered in tunnel_registry for TPROXY destination telemetry & SpeedLimit
+	tu1, ok1 := LookupTunnelUser("10.12.0.11")
+	tu2, ok2 := LookupTunnelUser("10.12.0.12")
+	if !ok1 || !ok2 || tu1.UID != 42 || tu1.ClientIP != "5.112.10.20" || tu2.ClientIP != "89.199.10.30" || tu1.Tag != "ipsec-8-500" {
+		t.Fatalf("unexpected tunnel_registry entries: tu1=%+v (%v) tu2=%+v (%v)", tu1, ok1, tu2, ok2)
+	}
+
+	// Global cross-server DeviceLimit: panel reports 3 alive globally (2 here + 1 on another server),
+	// and a brand-new 3rd SA (#3) connects -> #3 must be evicted!
+	c.SetAliveList(map[int]int{42: 3})
+	excessGlobal := c.processSasStats([]parsedSA{
+		{SAKey: "ipsec-8-500:#1", SAId: "1", Username: "user_42", RemoteIP: "127.0.0.1", RemotePort: 55181, VirtualIP: "10.12.0.11", InBytes: 5000, OutBytes: 10000},
+		{SAKey: "ipsec-8-500:#2", SAId: "2", Username: "user_42", RemoteIP: "127.0.0.1", RemotePort: 55182, VirtualIP: "10.12.0.12", InBytes: 6000, OutBytes: 12000},
+		{SAKey: "ipsec-8-500:#3", SAId: "3", Username: "user_42", RemoteIP: "127.0.0.1", RemotePort: 55183, VirtualIP: "10.12.0.13", InBytes: 100, OutBytes: 100},
+	})
+	if len(excessGlobal) == 0 {
+		t.Fatalf("expected excess SA to be evicted when global alive=3 exceeds DeviceLimit=2")
+	}
+
+	// Disconnecting #2 & #3 cleans up tunnel_registry for 10.12.0.12 and 10.12.0.13
+	c.processSasStats([]parsedSA{
+		{SAKey: "ipsec-8-500:#1", SAId: "1", Username: "user_42", RemoteIP: "127.0.0.1", RemotePort: 55181, VirtualIP: "10.12.0.11", InBytes: 5000, OutBytes: 10000},
+	})
+	if _, still := LookupTunnelUser("10.12.0.12"); still {
+		t.Fatalf("expected 10.12.0.12 to be unregistered on disconnect")
+	}
+	if _, ok := LookupTunnelUser("10.12.0.11"); !ok {
+		t.Fatalf("expected active 10.12.0.11 to remain registered")
+	}
+	UnregisterTunnelUserIfTag("10.12.0.11", "ipsec-8-500")
 }

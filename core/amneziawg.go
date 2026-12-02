@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/archnets/node/api/panel"
+	"github.com/archnets/node/core/relay/routing"
 	"github.com/archnets/node/limiter"
 	log "github.com/sirupsen/logrus"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
@@ -1064,8 +1065,9 @@ func (w *AmneziaWGCore) collectStats() {
 		rawEndpoint := parts[2]
 		clientEndpointIP := ""
 		if rawEndpoint != "" && rawEndpoint != "(none)" && assignedIP != "" {
-			if host, _, err := net.SplitHostPort(rawEndpoint); err == nil && host != "" {
-				clientEndpointIP = strings.TrimPrefix(host, "::ffff:")
+			if host, portStr, err := net.SplitHostPort(rawEndpoint); err == nil && host != "" {
+				port, _ := strconv.Atoi(portStr)
+				clientEndpointIP = routing.ResolveRelayClientIP(strings.TrimPrefix(host, "::ffff:"), port)
 				UpdateTunnelUserEndpoint(assignedIP, clientEndpointIP)
 			}
 		}
@@ -1170,8 +1172,9 @@ func parseAWGDumpOnlinePeers(
 		rawEndpoint := parts[2]
 		clientIP := ""
 		if rawEndpoint != "" && rawEndpoint != "(none)" {
-			if host, _, err := net.SplitHostPort(rawEndpoint); err == nil && host != "" {
-				clientIP = strings.TrimPrefix(host, "::ffff:")
+			if host, portStr, err := net.SplitHostPort(rawEndpoint); err == nil && host != "" {
+				port, _ := strconv.Atoi(portStr)
+				clientIP = routing.ResolveRelayClientIP(strings.TrimPrefix(host, "::ffff:"), port)
 			}
 		}
 		if clientIP == "" {

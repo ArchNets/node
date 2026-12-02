@@ -17,8 +17,9 @@ const (
 )
 
 var (
-	WriteRoutingHeader = protocol.WriteRoutingHeader
-	ReadRoutingHeader  = protocol.ReadRoutingHeader
+	WriteRoutingHeader            = protocol.WriteRoutingHeader
+	ReadRoutingHeader             = protocol.ReadRoutingHeader
+	ReadRoutingHeaderWithClientIP = protocol.ReadRoutingHeaderWithClientIP
 )
 
 // ForwarderRule defines a port or port-range routing configuration on the Entry server.

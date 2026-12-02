@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/archnets/node/api/panel"
+	"github.com/archnets/node/core/relay/routing"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -41,6 +42,7 @@ type IPsecConfig struct {
 	DNS              string // DNS servers for VPN clients (e.g. "8.8.8.8,1.1.1.1")
 	Subnet           string // IP pool subnet (e.g. "10.10.0.0/16")
 	MTU              int    // MTU for L2TP PPP links
+	LimiterTag       string // Limiter tag registered in limiter package (defaults to Tag)
 }
 
 // IPsecCore manages strongSwan IKEv2 and xl2tpd L2TP servers.
@@ -54,13 +56,15 @@ type IPsecCore struct {
 	mu          sync.RWMutex
 	users       map[int]*IPsecUser    // key: subscription ID
 	usersByName map[string]*IPsecUser // key: EAP/CHAP username
+	aliveList   map[int]int           // global active device counts by UID from panel
 
 	// Traffic accounting
-	trafficMu      sync.Mutex
-	traffic        map[int]*UserTraffic
-	lastSasStats   map[string]*sasStats
-	cachedOnline   []panel.OnlineUser
-	statsCollector *ipsecStatsCollector
+	trafficMu        sync.Mutex
+	traffic          map[int]*UserTraffic
+	lastSasStats     map[string]*sasStats
+	lastOnlineCounts map[int]int
+	cachedOnline     []panel.OnlineUser
+	statsCollector   *ipsecStatsCollector
 }
 
 // IPsecUser represents a user's IKEv2/L2TP credentials.
@@ -81,13 +85,32 @@ func NewIPsecCore(cfg IPsecConfig) *IPsecCore {
 	if cfg.AuthMethod == "" {
 		cfg.AuthMethod = "eap-mschapv2"
 	}
-	return &IPsecCore{
-		IPsecConfig:  cfg,
-		users:        make(map[int]*IPsecUser),
-		usersByName:  make(map[string]*IPsecUser),
-		traffic:      make(map[int]*UserTraffic),
-		lastSasStats: make(map[string]*sasStats),
+	if cfg.LimiterTag == "" {
+		cfg.LimiterTag = cfg.Tag
 	}
+	return &IPsecCore{
+		IPsecConfig:      cfg,
+		users:            make(map[int]*IPsecUser),
+		usersByName:      make(map[string]*IPsecUser),
+		aliveList:        make(map[int]int),
+		traffic:          make(map[int]*UserTraffic),
+		lastSasStats:     make(map[string]*sasStats),
+		lastOnlineCounts: make(map[int]int),
+	}
+}
+
+// SetAliveList updates the global per-UID active device counts fetched from the panel.
+func (c *IPsecCore) SetAliveList(alive map[int]int) {
+	if c == nil {
+		return
+	}
+	copied := make(map[int]int, len(alive))
+	for k, v := range alive {
+		copied[k] = v
+	}
+	c.mu.Lock()
+	c.aliveList = copied
+	c.mu.Unlock()
 }
 
 // getSubnet returns the configured subnet or a default based on mode.
@@ -191,6 +214,16 @@ func (c *IPsecCore) Stop() {
 		os.Remove(fmt.Sprintf("/run/xl2tpd-%s.pid", c.Tag))
 		os.Remove(fmt.Sprintf("/run/xl2tpd-%s.control", c.Tag))
 	}
+
+	// Unregister any active tunnel user IPs owned by this IPsecCore
+	c.trafficMu.Lock()
+	for sk, st := range c.lastSasStats {
+		if st != nil && st.VirtualIP != "" {
+			UnregisterTunnelUserIfTag(st.VirtualIP, c.effectiveLimiterTag())
+		}
+		delete(c.lastSasStats, sk)
+	}
+	c.trafficMu.Unlock()
 
 	c.teardownNAT()
 
@@ -1379,6 +1412,7 @@ type sasStats struct {
 	WindowStart  time.Time
 	WindowBytes  int64
 	LastDataTime time.Time
+	VirtualIP    string
 }
 
 type ipsecStatsCollector struct {
@@ -1388,24 +1422,34 @@ type ipsecStatsCollector struct {
 }
 
 type parsedSA struct {
-	SAKey    string
-	SAId     string
-	Username string
-	RemoteIP string
-	InBytes  int64
-	OutBytes int64
+	SAKey      string
+	SAId       string
+	Username   string
+	RemoteIP   string
+	RemotePort int
+	VirtualIP  string
+	InBytes    int64
+	OutBytes   int64
 }
 
 var (
-	reSAHeader = regexp.MustCompile(`^([A-Za-z0-9_.:-]+):\s+#(\d+),`)
-	reRemote   = regexp.MustCompile(`remote\s+'([^']+)'\s+@\s+([0-9a-fA-F:.]+)`)
-	reEAPUser  = regexp.MustCompile(`EAP:\s+'([^']+)'`)
-	reInLine   = regexp.MustCompile(`^\s*in\s+[0-9a-fA-F]+,\s*(\d+)\s+bytes`)
-	reOutLine  = regexp.MustCompile(`^\s*out\s+[0-9a-fA-F]+,\s*(\d+)\s+bytes`)
-	reInBytes  = regexp.MustCompile(`bytes_i(?:n)?=(\d+)`)
-	reOutBytes = regexp.MustCompile(`bytes_o(?:ut)?=(\d+)`)
-	reBytesAlt = regexp.MustCompile(`(\d+)\s+bytes_i.*?(\d+)\s+bytes_o`)
+	reSAHeader  = regexp.MustCompile(`^([A-Za-z0-9_.:-]+):\s+#(\d+),`)
+	reRemote    = regexp.MustCompile(`remote\s+'([^']+)'\s+@\s+([0-9a-fA-F:.]+)(?:\[(\d+)\])?`)
+	reVirtualIP = regexp.MustCompile(`\[(\d{1,3}(?:\.\d{1,3}){3})\]\s*$`)
+	reEAPUser   = regexp.MustCompile(`EAP:\s+'([^']+)'`)
+	reInLine    = regexp.MustCompile(`^\s*in\s+[0-9a-fA-F]+,\s*(\d+)\s+bytes`)
+	reOutLine   = regexp.MustCompile(`^\s*out\s+[0-9a-fA-F]+,\s*(\d+)\s+bytes`)
+	reInBytes   = regexp.MustCompile(`bytes_i(?:n)?=(\d+)`)
+	reOutBytes  = regexp.MustCompile(`bytes_o(?:ut)?=(\d+)`)
+	reBytesAlt  = regexp.MustCompile(`(\d+)\s+bytes_i.*?(\d+)\s+bytes_o`)
 )
+
+func (c *IPsecCore) effectiveLimiterTag() string {
+	if c.LimiterTag != "" {
+		return c.LimiterTag
+	}
+	return c.Tag
+}
 
 func (c *IPsecCore) parseSasOutput() []parsedSA {
 	if c.Mode == "l2tp" {
@@ -1416,7 +1460,18 @@ func (c *IPsecCore) parseSasOutput() []parsedSA {
 	if err != nil {
 		return nil
 	}
-	return parseSwanctlSasText(string(output))
+	all := parseSwanctlSasText(string(output))
+	if c.Tag == "" {
+		return all
+	}
+	filtered := make([]parsedSA, 0, len(all))
+	prefix := c.Tag + ":"
+	for _, sa := range all {
+		if strings.HasPrefix(sa.SAKey, prefix) {
+			filtered = append(filtered, sa)
+		}
+	}
+	return filtered
 }
 
 func parseSwanctlSasText(output string) []parsedSA {
@@ -1434,14 +1489,20 @@ func parseSwanctlSasText(output string) []parsedSA {
 			}
 			continue
 		}
-		if m := reRemote.FindStringSubmatch(line); len(m) == 3 {
+		if m := reRemote.FindStringSubmatch(line); len(m) >= 3 {
 			if current == nil {
 				current = &parsedSA{SAKey: m[1] + "@" + m[2]}
 			}
 			current.Username = m[1]
 			current.RemoteIP = m[2]
+			if len(m) >= 4 && m[3] != "" {
+				current.RemotePort, _ = strconv.Atoi(m[3])
+			}
 			if em := reEAPUser.FindStringSubmatch(line); len(em) == 2 {
 				current.Username = em[1]
+			}
+			if vm := reVirtualIP.FindStringSubmatch(strings.TrimSpace(line)); len(vm) == 2 {
+				current.VirtualIP = vm[1]
 			}
 			if current.SAKey == "" {
 				current.SAKey = current.Username + "@" + current.RemoteIP
@@ -1499,6 +1560,17 @@ func (c *IPsecCore) collectStats() {
 }
 
 func findExcessDeviceSAs(sas []parsedSA, deviceLimits map[string]int) []parsedSA {
+	return findExcessDeviceSAsWithGlobal(sas, deviceLimits, nil, nil, nil, nil)
+}
+
+func findExcessDeviceSAsWithGlobal(
+	sas []parsedSA,
+	deviceLimits map[string]int,
+	usernameToUID map[string]int,
+	aliveList map[int]int,
+	prevLocalCounts map[int]int,
+	existedSAKeys map[string]bool,
+) []parsedSA {
 	if len(deviceLimits) == 0 || len(sas) == 0 {
 		return nil
 	}
@@ -1511,9 +1583,6 @@ func findExcessDeviceSAs(sas []parsedSA, deviceLimits map[string]int) []parsedSA
 	var excess []parsedSA
 	for uname, list := range byUser {
 		limit := deviceLimits[uname]
-		if len(list) <= limit {
-			continue
-		}
 		sort.Slice(list, func(i, j int) bool {
 			ni, errI := strconv.Atoi(strings.TrimPrefix(list[i].SAId, "ppp"))
 			nj, errJ := strconv.Atoi(strings.TrimPrefix(list[j].SAId, "ppp"))
@@ -1522,8 +1591,55 @@ func findExcessDeviceSAs(sas []parsedSA, deviceLimits map[string]int) []parsedSA
 			}
 			return list[i].SAKey < list[j].SAKey
 		})
-		// Keep the newest `limit` sessions; terminate oldest excess sessions
-		excess = append(excess, list[:len(list)-limit]...)
+
+		allowedLocal := limit
+		if usernameToUID != nil && aliveList != nil {
+			if uid, ok := usernameToUID[uname]; ok {
+				globalAlive := aliveList[uid]
+				prevLocal := 0
+				if prevLocalCounts != nil {
+					prevLocal = prevLocalCounts[uid]
+				}
+				otherServers := globalAlive - prevLocal
+				if otherServers < 0 {
+					otherServers = 0
+				}
+				if otherServers > 0 {
+					allowedLocal = limit - otherServers
+					if allowedLocal < 0 {
+						allowedLocal = 0
+					}
+				}
+			}
+		}
+
+		// Protect existing sessions from false global-alive kicks when a single session
+		// just transitioned; only drop excess newest/brand-new SAs when otherServers > 0,
+		// or oldest SAs when local sessions alone exceed limit.
+		if len(list) > limit {
+			localExcess := len(list) - limit
+			excess = append(excess, list[:localExcess]...)
+			list = list[localExcess:]
+		}
+		if len(list) > allowedLocal && existedSAKeys != nil {
+			over := len(list) - allowedLocal
+			for i := len(list) - 1; i >= 0 && over > 0; i-- {
+				if !existedSAKeys[list[i].SAKey] {
+					excess = append(excess, list[i])
+					over--
+				}
+			}
+			if over > 0 && usernameToUID != nil && aliveList != nil {
+				if uid := usernameToUID[uname]; aliveList[uid] > limit {
+					for i := 0; i < len(list) && over > 0; i++ {
+						if existedSAKeys[list[i].SAKey] {
+							excess = append(excess, list[i])
+							over--
+						}
+					}
+				}
+			}
+		}
 	}
 	return excess
 }
@@ -1531,10 +1647,12 @@ func findExcessDeviceSAs(sas []parsedSA, deviceLimits map[string]int) []parsedSA
 func (c *IPsecCore) processSasStats(sas []parsedSA) []parsedSA {
 	c.mu.RLock()
 	usernameToUID := make(map[string]int, len(c.usersByName))
+	usernameToUUID := make(map[string]string, len(c.usersByName))
 	deviceLimits := make(map[string]int, len(c.usersByName))
 	for uname, u := range c.usersByName {
 		if u != nil {
 			usernameToUID[uname] = u.UID
+			usernameToUUID[uname] = u.UUID
 			if u.DeviceLimit > 0 {
 				deviceLimits[uname] = u.DeviceLimit
 			}
@@ -1543,19 +1661,35 @@ func (c *IPsecCore) processSasStats(sas []parsedSA) []parsedSA {
 	if len(usernameToUID) == 0 && len(c.users) > 0 {
 		for _, user := range c.users {
 			usernameToUID[user.Username] = user.UID
+			usernameToUUID[user.Username] = user.UUID
 			if user.DeviceLimit > 0 {
 				deviceLimits[user.Username] = user.DeviceLimit
 			}
 		}
 	}
+	aliveCopy := make(map[int]int, len(c.aliveList))
+	for k, v := range c.aliveList {
+		aliveCopy[k] = v
+	}
 	c.mu.RUnlock()
 
+	limiterTag := c.effectiveLimiterTag()
 	now := time.Now()
 	c.trafficMu.Lock()
 
+	existedKeys := make(map[string]bool, len(c.lastSasStats))
+	for k := range c.lastSasStats {
+		existedKeys[k] = true
+	}
+	prevLocalCounts := make(map[int]int, len(c.lastOnlineCounts))
+	for k, v := range c.lastOnlineCounts {
+		prevLocalCounts[k] = v
+	}
+
 	present := make(map[string]bool, len(sas))
-	onlineSeen := make(map[int]bool)
+	onlineSeen := make(map[string]bool)
 	onlineList := make([]panel.OnlineUser, 0, len(sas))
+	newLocalCounts := make(map[int]int)
 
 	for _, sa := range sas {
 		statKey := sa.SAKey
@@ -1567,10 +1701,26 @@ func (c *IPsecCore) processSasStats(sas []parsedSA) []parsedSA {
 		if !ok {
 			continue
 		}
+		uuid := usernameToUUID[sa.Username]
+		if uuid == "" {
+			uuid = sa.Username
+		}
+
+		realIP := routing.ResolveRelayClientIP(sa.RemoteIP, sa.RemotePort)
+		if sa.VirtualIP != "" {
+			RegisterTunnelUser(sa.VirtualIP, uid, uuid, limiterTag)
+			if realIP != "" && realIP != "127.0.0.1" && realIP != "::1" {
+				UpdateTunnelUserEndpoint(sa.VirtualIP, realIP)
+			}
+		}
+
 		last, exists := c.lastSasStats[statKey]
 		if !exists {
 			last = &sasStats{WindowStart: now}
 			c.lastSasStats[statKey] = last
+		}
+		if sa.VirtualIP != "" {
+			last.VirtualIP = sa.VirtualIP
 		}
 		var dlDelta, ulDelta int64
 		if sa.OutBytes >= last.OutBytes {
@@ -1604,26 +1754,41 @@ func (c *IPsecCore) processSasStats(sas []parsedSA) []parsedSA {
 			c.traffic[uid].Upload += ulDelta
 		}
 
-		if !last.LastDataTime.IsZero() && now.Sub(last.LastDataTime) <= ipsecOnlineActiveWindow && !onlineSeen[uid] {
-			onlineSeen[uid] = true
-			onlineList = append(onlineList, panel.OnlineUser{
-				UID: uid,
-				IP:  sa.RemoteIP,
-			})
+		if !last.LastDataTime.IsZero() && now.Sub(last.LastDataTime) <= ipsecOnlineActiveWindow {
+			onlineIP := realIP
+			if (onlineIP == "" || onlineIP == "127.0.0.1" || onlineIP == "::1") && sa.VirtualIP != "" {
+				onlineIP = sa.VirtualIP
+			}
+			if onlineIP == "" {
+				onlineIP = sa.RemoteIP
+			}
+			dedupKey := strconv.Itoa(uid) + ":" + onlineIP
+			if !onlineSeen[dedupKey] {
+				onlineSeen[dedupKey] = true
+				newLocalCounts[uid]++
+				onlineList = append(onlineList, panel.OnlineUser{
+					UID: uid,
+					IP:  onlineIP,
+				})
+			}
 		}
 	}
 
 	c.cachedOnline = onlineList
+	c.lastOnlineCounts = newLocalCounts
 
-	// Clean up stale stats for disconnected SAs
-	for sk := range c.lastSasStats {
+	// Clean up stale stats & tunnel IP registrations for disconnected SAs
+	for sk, st := range c.lastSasStats {
 		if !present[sk] {
+			if st != nil && st.VirtualIP != "" {
+				UnregisterTunnelUserIfTag(st.VirtualIP, limiterTag)
+			}
 			delete(c.lastSasStats, sk)
 		}
 	}
 	c.trafficMu.Unlock()
 
-	return findExcessDeviceSAs(sas, deviceLimits)
+	return findExcessDeviceSAsWithGlobal(sas, deviceLimits, usernameToUID, aliveCopy, prevLocalCounts, existedKeys)
 }
 
 // parseL2TPOnlineUsers reads the PPP user-to-interface map and collects
@@ -1635,18 +1800,29 @@ func (c *IPsecCore) parseL2TPOnlineUsers() []parsedSA {
 		return nil
 	}
 
+	// Best-effort resolve L2TP client external IP from strongSwan transport SAs on this tag
+	var transportSAS []parsedSA
+	if out, sErr := exec.Command("swanctl", "--list-sas").CombinedOutput(); sErr == nil {
+		prefix := c.Tag + ":"
+		for _, sa := range parseSwanctlSasText(string(out)) {
+			if strings.HasPrefix(sa.SAKey, prefix) {
+				transportSAS = append(transportSAS, sa)
+			}
+		}
+	}
+
 	var result []parsedSA
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	for _, line := range lines {
+	for idx, line := range lines {
 		parts := strings.Fields(line)
 		if len(parts) < 2 {
 			continue
 		}
 		username := parts[0]
 		iface := parts[1]
-		remoteIP := ""
+		virtualIP := ""
 		if len(parts) >= 3 {
-			remoteIP = parts[2]
+			virtualIP = parts[2]
 		}
 		// Skip stale interface entries that no longer exist in sysfs
 		if _, statErr := os.Stat(fmt.Sprintf("/sys/class/net/%s", iface)); statErr != nil {
@@ -1657,13 +1833,28 @@ func (c *IPsecCore) parseL2TPOnlineUsers() []parsedSA {
 		rxBytes := readSysfsInt64(fmt.Sprintf("/sys/class/net/%s/statistics/rx_bytes", iface))
 		txBytes := readSysfsInt64(fmt.Sprintf("/sys/class/net/%s/statistics/tx_bytes", iface))
 
+		remoteIP := virtualIP
+		remotePort := 0
+		if len(transportSAS) > 0 {
+			saIdx := idx
+			if saIdx >= len(transportSAS) {
+				saIdx = len(transportSAS) - 1
+			}
+			if transportSAS[saIdx].RemoteIP != "" {
+				remoteIP = transportSAS[saIdx].RemoteIP
+				remotePort = transportSAS[saIdx].RemotePort
+			}
+		}
+
 		result = append(result, parsedSA{
-			SAKey:    c.Tag + ":" + iface,
-			SAId:     iface,
-			Username: username,
-			RemoteIP: remoteIP,
-			InBytes:  rxBytes, // rx on server = upload from user
-			OutBytes: txBytes, // tx on server = download for user
+			SAKey:      c.Tag + ":" + iface,
+			SAId:       iface,
+			Username:   username,
+			RemoteIP:   remoteIP,
+			RemotePort: remotePort,
+			VirtualIP:  virtualIP,
+			InBytes:    rxBytes, // rx on server = upload from user
+			OutBytes:   txBytes, // tx on server = download for user
 		})
 	}
 	return result

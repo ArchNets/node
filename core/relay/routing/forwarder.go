@@ -57,7 +57,11 @@ func HandleEntryTCPClient(clientConn net.Conn, targetPort uint16, claimStreamFn 
 	}).Debug("[Relay] Splicing client connection to Exit target port")
 
 	_ = stream.SetWriteDeadline(time.Now().Add(3 * time.Second))
-	if err := WriteRoutingHeader(stream, RouteProtoTCP, targetPort); err != nil {
+	var clientIP net.IP
+	if addr, ok := clientConn.RemoteAddr().(*net.TCPAddr); ok && addr != nil {
+		clientIP = addr.IP
+	}
+	if err := WriteRoutingHeader(stream, RouteProtoTCP, targetPort, clientIP); err != nil {
 		return
 	}
 	_ = stream.SetWriteDeadline(time.Time{})
@@ -139,6 +143,12 @@ func HandleEntryTCPClient(clientConn net.Conn, targetPort uint16, claimStreamFn 
 
 // HandleExitTCPForward connects to the local target port on Exit and splices bytes to stream.
 func HandleExitTCPForward(stream net.Conn, targetIP string, targetPort uint16, stats *telemetry.Stats, ruleOpt ...*ForwarderRule) {
+	HandleExitTCPForwardWithClientIP(stream, targetIP, targetPort, stats, "", ruleOpt...)
+}
+
+// HandleExitTCPForwardWithClientIP connects to the local target port on Exit, registers any
+// propagated real client IP for the ephemeral loopback socket, and splices bytes to stream.
+func HandleExitTCPForwardWithClientIP(stream net.Conn, targetIP string, targetPort uint16, stats *telemetry.Stats, clientIP string, ruleOpt ...*ForwarderRule) {
 	defer stream.Close()
 
 	if targetIP == "" {
@@ -159,6 +169,13 @@ func HandleExitTCPForward(stream net.Conn, targetIP string, targetPort uint16, s
 	}
 	defer targetConn.Close()
 	transport.TuneTCPConn(targetConn)
+
+	if clientIP != "" {
+		if laddr, ok := targetConn.LocalAddr().(*net.TCPAddr); ok && laddr != nil && laddr.Port > 0 {
+			RegisterRelayClientEndpoint(laddr.Port, clientIP)
+			defer UnregisterRelayClientEndpoint(laddr.Port)
+		}
+	}
 
 	log.WithFields(log.Fields{
 		"targetAddr": targetAddr,

@@ -23,6 +23,7 @@ import (
 
 	"github.com/archnets/node/api/panel"
 	"github.com/archnets/node/common/format"
+	"github.com/archnets/node/core/relay/routing"
 	"github.com/archnets/node/limiter"
 	log "github.com/sirupsen/logrus"
 )
@@ -86,6 +87,7 @@ type ovpnSession struct {
 	UID          int
 	UUID         string
 	IP           string
+	PoolIP       string
 	CID          string
 	LastBytesIn  int64
 	LastBytesOut int64
@@ -455,7 +457,11 @@ func (o *OpenVPNCore) eventLoop(mgmt ovpnResponder) {
 		case "CLIENT_REAUTH":
 			o.handleClientConnect(ev, true, mgmt)
 		case "CLIENT_DISCONNECT":
-			o.sessions.Delete(ev.cid)
+			if v, loaded := o.sessions.LoadAndDelete(ev.cid); loaded {
+				if sess, ok := v.(*ovpnSession); ok && sess != nil && sess.PoolIP != "" {
+					UnregisterTunnelUserIfTag(sess.PoolIP, o.effectiveLimiterTag())
+				}
+			}
 		case "BYTECOUNT_CLI":
 			o.handleByteCount(ev)
 		}
@@ -477,6 +483,7 @@ func denyClientAsync(cid, kid, reason, tag string, resp ovpnResponder) {
 }
 
 func extractOpenVPNClientIP(env map[string]string) string {
+	var rawIP string
 	for _, key := range []string{"untrusted_ip", "untrusted_ip6", "trusted_ip", "trusted_ip6"} {
 		raw := strings.TrimSpace(env[key])
 		if raw == "" {
@@ -490,13 +497,35 @@ func extractOpenVPNClientIP(env map[string]string) string {
 		raw = strings.TrimPrefix(raw, "::ffff:")
 		if parsed := net.ParseIP(raw); parsed != nil {
 			if v4 := parsed.To4(); v4 != nil {
-				return v4.String()
+				rawIP = v4.String()
+			} else {
+				rawIP = parsed.String()
 			}
-			return parsed.String()
+		} else {
+			rawIP = raw
 		}
-		return raw
+		break
 	}
-	return ""
+	if rawIP == "" {
+		return ""
+	}
+	var port int
+	for _, pkey := range []string{"untrusted_port", "trusted_port"} {
+		if ps := strings.TrimSpace(env[pkey]); ps != "" {
+			if p, err := strconv.Atoi(ps); err == nil && p > 0 {
+				port = p
+				break
+			}
+		}
+	}
+	return routing.ResolveRelayClientIP(rawIP, port)
+}
+
+func (o *OpenVPNCore) effectiveLimiterTag() string {
+	if o.LimiterTag != "" {
+		return o.LimiterTag
+	}
+	return o.Tag
 }
 
 func (o *OpenVPNCore) handleClientConnect(ev ovpnEvent, isReauth bool, resp ovpnResponder) {
@@ -550,10 +579,19 @@ func (o *OpenVPNCore) handleClientConnect(ev ovpnEvent, isReauth bool, resp ovpn
 		}
 	}
 
+	poolIP := strings.TrimSpace(ev.env["ifconfig_pool_remote_ip"])
+	if poolIP != "" {
+		RegisterTunnelUser(poolIP, uid, username, o.effectiveLimiterTag())
+		if ip != "" && ip != "127.0.0.1" && ip != "::1" {
+			UpdateTunnelUserEndpoint(poolIP, ip)
+		}
+	}
+
 	o.sessions.Store(ev.cid, &ovpnSession{
 		UID:          uid,
 		UUID:         username,
 		IP:           ip,
+		PoolIP:       poolIP,
 		CID:          ev.cid,
 		LastBytesIn:  lastIn,
 		LastBytesOut: lastOut,

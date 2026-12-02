@@ -296,6 +296,9 @@ func (e *Engine) Start() error {
 					e.logger.WithField("err", pErr).Warn("[Relay] Failed to open L3 raw packet pump")
 				}
 			}
+			if e.cfg.Role == "exit" {
+				routing.StartL3ClientHintListener(e.ctx, tunDev.LocalIP())
+			}
 		} else {
 			e.logger.WithField("err", err).Debug("[Relay] Layer-3 TUN device skipped (running unprivileged or in sandbox)")
 		}
@@ -2465,7 +2468,7 @@ func (e *Engine) serveExitStream(stream net.Conn) {
 	}
 
 	_ = stream.SetDeadline(time.Time{})
-	proto, targetPort, err := routing.ReadRoutingHeader(stream)
+	proto, targetPort, clientIP, err := routing.ReadRoutingHeaderWithClientIP(stream)
 
 	e.idleStreams.Delete(stream)
 	e.idleWaiters.Add(-1)
@@ -2484,21 +2487,21 @@ func (e *Engine) serveExitStream(stream net.Conn) {
 		if fwdRule != nil && strings.TrimSpace(fwdRule.TargetIP) != "" {
 			targetIP = strings.TrimSpace(fwdRule.TargetIP)
 		}
-		routing.HandleExitTCPForward(stream, targetIP, targetPort, e.Stats, fwdRule)
+		routing.HandleExitTCPForwardWithClientIP(stream, targetIP, targetPort, e.Stats, clientIP, fwdRule)
 	case routing.RouteProtoUDP:
 		fwdRule := e.findForwarderRule(targetPort)
 		targetIP := e.cfg.TargetIP
 		if fwdRule != nil && strings.TrimSpace(fwdRule.TargetIP) != "" {
 			targetIP = strings.TrimSpace(fwdRule.TargetIP)
 		}
-		routing.HandleExitUDPForward(stream, targetIP, targetPort, e.Stats, false, fwdRule)
+		routing.HandleExitUDPForwardWithClientIP(stream, targetIP, targetPort, e.Stats, false, clientIP, fwdRule)
 	case routing.RouteProtoUDPGaming:
 		fwdRule := e.findForwarderRule(targetPort)
 		targetIP := e.cfg.TargetIP
 		if fwdRule != nil && strings.TrimSpace(fwdRule.TargetIP) != "" {
 			targetIP = strings.TrimSpace(fwdRule.TargetIP)
 		}
-		routing.HandleExitUDPForward(stream, targetIP, targetPort, e.Stats, true, fwdRule)
+		routing.HandleExitUDPForwardWithClientIP(stream, targetIP, targetPort, e.Stats, true, clientIP, fwdRule)
 	case routing.RouteProtoTUN:
 		e.runL3StreamDuplex(stream)
 	case routing.RouteProtoProbe:

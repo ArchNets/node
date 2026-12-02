@@ -267,6 +267,11 @@ func StartL3DirectUDPForwarder(
 					transport.SetSocketQoS(tunUDP)
 				}
 
+				// Notify Exit over the internal TUN hint channel so Exit knows the real external client IP
+				if laddr, ok := tunUDP.LocalAddr().(*net.UDPAddr); ok && laddr != nil && laddr.Port > 0 {
+					SendL3ClientHint(tunLocalIP, tunPeerIP, laddr.Port, clientAddr.IP)
+				}
+
 				addrCopy := *clientAddr
 				var gate *FlowGate
 				if rule != nil && rule.FlowMode != "" && rule.FlowMode != "bidirectional" {
@@ -296,8 +301,15 @@ func StartL3DirectUDPForwarder(
 							sessions.Delete(k)
 						}()
 
+						lastHint := time.Now()
 						downBuf := make([]byte, 65536)
 						for {
+							if time.Since(lastHint) >= 60*time.Second {
+								lastHint = time.Now()
+								if laddr, ok := s.tunConn.LocalAddr().(*net.UDPAddr); ok && laddr != nil && laddr.Port > 0 {
+									SendL3ClientHint(tunLocalIP, tunPeerIP, laddr.Port, s.clientAddr.IP)
+								}
+							}
 							_ = s.tunConn.SetReadDeadline(time.Now().Add(l3DirectIdleTimeout))
 							nr, rErr := s.tunConn.Read(downBuf)
 							if rErr != nil {
@@ -548,7 +560,7 @@ func StartUDPListenerLoop(
 				if gamingMode {
 					proto = RouteProtoUDPGaming
 				}
-				if err := WriteRoutingHeader(stream, proto, uint16(targetPort)); err != nil {
+				if err := WriteRoutingHeader(stream, proto, uint16(targetPort), cAddr.IP); err != nil {
 					releaseInflight()
 					_ = stream.Close()
 					return
@@ -583,7 +595,7 @@ func StartUDPListenerLoop(
 						transport.TuneTCPConn(twin)
 						transport.SetSocketQoS(twin)
 						_ = twin.SetWriteDeadline(time.Now().Add(2 * time.Second))
-						if err := WriteRoutingHeader(twin, RouteProtoUDPGaming, uint16(targetPort)); err == nil {
+						if err := WriteRoutingHeader(twin, RouteProtoUDPGaming, uint16(targetPort), cAddr.IP); err == nil {
 							if _, kErr := twin.Write(sessKey[:]); kErr == nil {
 								_ = twin.SetWriteDeadline(time.Time{})
 								newSess.StreamTwin = twin
@@ -755,7 +767,7 @@ type exitGamingSession struct {
 
 var exitGamingSessMap sync.Map // [8]byte -> *exitGamingSession
 
-func handleExitGamingUDPForward(stream net.Conn, targetIP string, targetPort uint16, stats *telemetry.Stats, ruleOpt ...*ForwarderRule) {
+func handleExitGamingUDPForward(stream net.Conn, targetIP string, targetPort uint16, stats *telemetry.Stats, clientIP string, ruleOpt ...*ForwarderRule) {
 	defer stream.Close()
 
 	var rule *ForwarderRule
@@ -793,6 +805,13 @@ func handleExitGamingUDPForward(stream net.Conn, targetIP string, targetPort uin
 		_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
 		_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
 		transport.SetSocketQoS(udpConn)
+		localUDPPort := 0
+		if laddr, ok := udpConn.LocalAddr().(*net.UDPAddr); ok && laddr != nil {
+			localUDPPort = laddr.Port
+			if clientIP != "" {
+				RegisterRelayClientEndpoint(localUDPPort, clientIP)
+			}
+		}
 
 		var gate *FlowGate
 		if rule != nil && rule.FlowMode == "upload_only" {
@@ -822,6 +841,9 @@ func handleExitGamingUDPForward(stream net.Conn, targetIP string, targetPort uin
 			go func(gs *exitGamingSession) {
 				defer func() {
 					exitGamingSessMap.Delete(gs.key)
+					if laddr, ok := gs.udpConn.LocalAddr().(*net.UDPAddr); ok && laddr != nil {
+						UnregisterRelayClientEndpoint(laddr.Port)
+					}
 					_ = gs.udpConn.Close()
 					if gs.gate != nil {
 						gs.gate.Close()
@@ -901,6 +923,9 @@ func handleExitGamingUDPForward(stream net.Conn, targetIP string, targetPort uin
 		sess.mu.Unlock()
 		if remaining == 0 {
 			exitGamingSessMap.Delete(sess.key)
+			if laddr, ok := sess.udpConn.LocalAddr().(*net.UDPAddr); ok && laddr != nil {
+				UnregisterRelayClientEndpoint(laddr.Port)
+			}
 			_ = sess.udpConn.Close()
 		}
 	}()
@@ -936,8 +961,13 @@ func handleExitGamingUDPForward(stream net.Conn, targetIP string, targetPort uin
 
 // HandleExitUDPForward handles exit UDP stream by un-framing datagrams to target UDP socket.
 func HandleExitUDPForward(stream net.Conn, targetIP string, targetPort uint16, stats *telemetry.Stats, gamingMode bool, ruleOpt ...*ForwarderRule) {
+	HandleExitUDPForwardWithClientIP(stream, targetIP, targetPort, stats, gamingMode, "", ruleOpt...)
+}
+
+// HandleExitUDPForwardWithClientIP handles exit UDP stream and registers the real client IP for the ephemeral socket.
+func HandleExitUDPForwardWithClientIP(stream net.Conn, targetIP string, targetPort uint16, stats *telemetry.Stats, gamingMode bool, clientIP string, ruleOpt ...*ForwarderRule) {
 	if gamingMode {
-		handleExitGamingUDPForward(stream, targetIP, targetPort, stats, ruleOpt...)
+		handleExitGamingUDPForward(stream, targetIP, targetPort, stats, clientIP, ruleOpt...)
 		return
 	}
 	defer stream.Close()
@@ -966,6 +996,13 @@ func HandleExitUDPForward(stream net.Conn, targetIP string, targetPort uint16, s
 		return
 	}
 	defer udpConn.Close()
+
+	if clientIP != "" {
+		if laddr, ok := udpConn.LocalAddr().(*net.UDPAddr); ok && laddr != nil && laddr.Port > 0 {
+			RegisterRelayClientEndpoint(laddr.Port, clientIP)
+			defer UnregisterRelayClientEndpoint(laddr.Port)
+		}
+	}
 
 	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
 	_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)

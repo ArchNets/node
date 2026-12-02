@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/archnets/node/api/panel"
+	"github.com/archnets/node/core/relay/routing"
 	"github.com/archnets/node/limiter"
 	log "github.com/sirupsen/logrus"
 	"golang.zx2c4.com/wireguard/wgctrl"
@@ -420,7 +421,7 @@ func filterOnlineWGPeers(
 
 		var clientIP string
 		if peer.Endpoint != nil && peer.Endpoint.IP != nil {
-			clientIP = normalizeWGEndpointIP(peer.Endpoint.IP)
+			clientIP = routing.ResolveRelayClientIP(normalizeWGEndpointIP(peer.Endpoint.IP), peer.Endpoint.Port)
 		}
 		if clientIP == "" {
 			continue
@@ -717,7 +718,7 @@ func (w *WireGuardCore) collectStats() {
 		// Update real client IP in tunnel registry whenever endpoint is available
 		clientEndpointIP := ""
 		if peer.Endpoint != nil && peer.Endpoint.IP != nil {
-			clientEndpointIP = normalizeWGEndpointIP(peer.Endpoint.IP)
+			clientEndpointIP = routing.ResolveRelayClientIP(normalizeWGEndpointIP(peer.Endpoint.IP), peer.Endpoint.Port)
 			UpdateTunnelUserEndpoint(assignedIP, clientEndpointIP)
 		}
 

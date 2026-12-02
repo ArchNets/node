@@ -113,6 +113,7 @@ func (c *IPsecController) Start() error {
 
 	// Create and start IPsec core
 	c.ipsecCore = vCore.NewIPsecCore(cfg)
+	c.ipsecCore.SetAliveList(aliveList)
 	c.ipsecCore.DropICMPUnreachable = c.info.Protocol.DropICMPUnreachable
 
 	if c.info.Protocol.EnableTProxy {
@@ -197,6 +198,9 @@ func (c *IPsecController) userListMonitor() error {
 	}
 	if newAlive != nil {
 		c.limiter.SetAliveList(newAlive)
+		if c.ipsecCore != nil {
+			c.ipsecCore.SetAliveList(newAlive)
+		}
 	}
 	if newUsers == nil {
 		return nil // 304 Not Modified
