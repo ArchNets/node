@@ -65,7 +65,7 @@ func TestOpenVPNLimiterTagMatch(t *testing.T) {
 	users := []panel.UserInfo{
 		{Id: 1, Uuid: "user-uuid-1", DeviceLimit: 0},
 	}
-	l := limiter.AddLimiter("openvpn", tag, users, nil)
+	l := limiter.AddLimiter("openvpn", tag, users, nil, limiter.Limits{})
 
 	// Case 1: Wrong tag (openvpn-27-6444-tcp) causes instant rejection because key not found!
 	wrongTagUUID := format.UserTag(tag+"-tcp", "user-uuid-1")

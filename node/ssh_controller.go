@@ -77,7 +77,7 @@ func (c *SSHController) Start() error {
 	}
 
 	// Create limiter for this protocol
-	c.limiter = limiter.AddLimiter(c.info.Type, c.tag, users, aliveList)
+	c.limiter = limiter.AddLimiter(c.info.Type, c.tag, users, aliveList, limiter.LimitsFromProtocol(c.info.Protocol))
 
 	// Determine host key path
 	hostKeyPath := ""

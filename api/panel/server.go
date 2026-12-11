@@ -195,6 +195,17 @@ type RealityLimitFallback struct {
 }
 
 type Protocol struct {
+	// Entry-pool capacity control, pushed by the panel (doc/entry-pools-plan.md §8).
+	// All four are zero-valued when the server is not part of an entry pool, which keeps the
+	// previous behaviour exactly: no cap, no shaping.
+	MaxClients       int    `json:"max_clients,omitempty"`
+	FairShareEnabled bool   `json:"fair_share_enabled,omitempty"`
+	BandwidthMbps    int    `json:"bandwidth_mbps,omitempty"`
+	FairShareMinMbps int    `json:"fair_share_min_mbps,omitempty"`
+	// CapacityGroup ties all inbounds of one server together so the cap and the fair share apply
+	// to the box, not to each inbound separately. Empty = every inbound is its own group.
+	CapacityGroup string `json:"capacity_group,omitempty"`
+
 	Type                         string               `json:"type"`
 	Port                         int                  `json:"port"`
 	ListenIP                     string               `json:"listen_ip"` // Listen IP (default: 0.0.0.0, use 127.0.0.1 for reverse proxy)

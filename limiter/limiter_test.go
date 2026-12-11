@@ -49,7 +49,7 @@ func TestGetOnlineDevice(t *testing.T) {
 		201: 1,
 	}
 
-	l := AddLimiter("vless", "vless:14", users, aliveList)
+	l := AddLimiter("vless", "vless:14", users, aliveList, Limits{})
 
 	ipMap := new(sync.Map)
 	ipMap.Store("3.3.3.3", 201)
@@ -95,7 +95,7 @@ func TestUpdateUserPreservesAliveList(t *testing.T) {
 		10: 2,
 	}
 
-	l := AddLimiter("vless", "vless:1", users, aliveList)
+	l := AddLimiter("vless", "vless:1", users, aliveList, Limits{})
 
 	// User limit modified: diffUserList returns user in both deleted and added
 	deleted := []panel.UserInfo{

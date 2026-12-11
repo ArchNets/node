@@ -109,7 +109,7 @@ func (c *OpenVPNController) Start() error {
 		aliveList = make(map[int]int)
 	}
 
-	c.limiter = limiter.AddLimiter(c.info.Type, c.tag, users, aliveList)
+	c.limiter = limiter.AddLimiter(c.info.Type, c.tag, users, aliveList, limiter.LimitsFromProtocol(c.info.Protocol))
 
 	var certFile, keyFile string
 	if c.info.Protocol.CertMode != "" && c.info.Protocol.CertMode != "none" {

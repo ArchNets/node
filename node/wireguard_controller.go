@@ -63,7 +63,7 @@ func (c *WireGuardController) Start() error {
 	}
 
 	// Create limiter for this protocol
-	c.limiter = limiter.AddLimiter(c.info.Type, c.tag, users, aliveList)
+	c.limiter = limiter.AddLimiter(c.info.Type, c.tag, users, aliveList, limiter.LimitsFromProtocol(c.info.Protocol))
 
 	// Get WireGuard configuration from protocol
 	address := "10.0.0.1/16" // Default
