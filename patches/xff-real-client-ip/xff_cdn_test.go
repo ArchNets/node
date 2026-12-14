@@ -17,11 +17,11 @@ func TestApplyTrustedXForwardedFor_CFConnectingIPWins(t *testing.T) {
 
 	header := http.Header{}
 	header.Add("X-Forwarded-For", "1.2.3.4, 5.6.7.8") // 1.2.3.4 is client-supplied
-	header.Add("CF-Connecting-IP", "94.182.11.7")     // real client, set by CF
+	header.Add("CF-Connecting-IP", "203.0.113.7")     // real client, set by CF
 
 	addr := ApplyTrustedXForwardedFor(header, []string{"CF-Connecting-IP"}, remoteAddr)
-	if addr.String() != "94.182.11.7:0" {
-		t.Fatalf("want CF-Connecting-IP 94.182.11.7:0, got %v", addr)
+	if addr.String() != "203.0.113.7:0" {
+		t.Fatalf("want CF-Connecting-IP 203.0.113.7:0, got %v", addr)
 	}
 }
 
@@ -30,11 +30,11 @@ func TestApplyTrustedXForwardedFor_CFConnectingIPOnly(t *testing.T) {
 	remoteAddr := &gonet.TCPAddr{IP: gonet.ParseIP("172.71.12.198"), Port: 10814}
 
 	header := http.Header{}
-	header.Add("CF-Connecting-IP", "94.182.11.7")
+	header.Add("CF-Connecting-IP", "203.0.113.7")
 
 	addr := ApplyTrustedXForwardedFor(header, []string{"CF-Connecting-IP"}, remoteAddr)
-	if addr.String() != "94.182.11.7:0" {
-		t.Fatalf("want 94.182.11.7:0, got %v", addr)
+	if addr.String() != "203.0.113.7:0" {
+		t.Fatalf("want 203.0.113.7:0, got %v", addr)
 	}
 }
 
@@ -57,12 +57,12 @@ func TestApplyTrustedXForwardedFor_XRealIP(t *testing.T) {
 	remoteAddr := &gonet.TCPAddr{IP: gonet.ParseIP("10.0.0.5"), Port: 443}
 
 	header := http.Header{}
-	header.Add("X-Forwarded-For", "1.2.3.4, 94.182.11.7")
-	header.Add("X-Real-IP", "94.182.11.7")
+	header.Add("X-Forwarded-For", "1.2.3.4, 203.0.113.7")
+	header.Add("X-Real-IP", "203.0.113.7")
 
 	addr := ApplyTrustedXForwardedFor(header, []string{"X-Real-IP"}, remoteAddr)
-	if addr.String() != "94.182.11.7:0" {
-		t.Fatalf("want 94.182.11.7:0, got %v", addr)
+	if addr.String() != "203.0.113.7:0" {
+		t.Fatalf("want 203.0.113.7:0, got %v", addr)
 	}
 }
 

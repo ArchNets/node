@@ -2,7 +2,7 @@
 
 ## What the node logs actually said
 
-Node `5.75.200.188` (`cx33-nbg1-11`), single listener `*:443` (pid 297527):
+One production exit node, single public listener `*:443`:
 
 ```
 344,316 × [Warning] common/protocol/http: received "X-Forwarded-For" from 172.71.12.198:10814
