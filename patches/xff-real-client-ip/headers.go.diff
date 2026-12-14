@@ -1,0 +1,50 @@
+--- a/common/protocol/http/headers.go	2026-11-16 12:18:40.255298529 +0330
++++ b/common/protocol/http/headers.go	2026-12-15 01:51:14.882239819 +0330
+@@ -10,8 +10,46 @@
+ 	"github.com/xtls/xray-core/common/net"
+ )
+ 
+-// ApplyTrustedXForwardedFor returns remoteAddr overridden by X-Forwarded-For only when a configured trusted header is present.
++// singleValueClientIPHeaders are set to a single, proxy-authoritative value by the
++// reverse proxy / CDN in front of us. A client cannot append to them the way it can
++// append to X-Forwarded-For, so the value is safe to trust once the header name is
++// listed in sockopt.trustedXForwardedFor.
++var singleValueClientIPHeaders = []string{"CF-Connecting-IP", "True-Client-IP", "X-Real-IP"}
++
++func isSingleValueClientIPHeader(name string) bool {
++	for _, h := range singleValueClientIPHeaders {
++		if strings.EqualFold(h, name) {
++			return true
++		}
++	}
++	return false
++}
++
++// ApplyTrustedXForwardedFor returns remoteAddr overridden by the client IP reported by
++// a trusted proxy. A trusted single-value header (CF-Connecting-IP, True-Client-IP,
++// X-Real-IP) takes precedence over X-Forwarded-For, whose leading element is
++// client-controlled and therefore spoofable.
+ func ApplyTrustedXForwardedFor(header http.Header, trusted []string, remoteAddr net.Addr) net.Addr {
++	for _, t := range trusted {
++		if !isSingleValueClientIPHeader(t) {
++			continue
++		}
++		v := strings.TrimSpace(header.Get(t))
++		if v == "" {
++			continue
++		}
++		if addr := net.ParseAddress(v); addr.Family().IsIP() {
++			return &net.TCPAddr{
++				IP:   addr.IP(),
++				Port: 0,
++			}
++		}
++		// The proxy header is present but unusable: never fall back to the spoofable
++		// X-Forwarded-For in that case.
++		errors.LogError(context.Background(), `ignored unparsable "`, t, `" from `, remoteAddr, `: `, v)
++		return remoteAddr
++	}
++
+ 	value := header.Get("X-Forwarded-For")
+ 	if value == "" {
+ 		return remoteAddr
