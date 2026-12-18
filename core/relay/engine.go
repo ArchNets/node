@@ -87,6 +87,7 @@ type Config struct {
 	Logger              *log.Entry
 	OnProbeSample       func(tunnelID int, sample *telemetry.BandwidthSample)
 	OnPoolActive        func(tunnelID int)
+	ReverseStreamSink   func(stream net.Conn)
 	OnBenchmarkCoord    func(tunnelID int, stream net.Conn)
 }
 
@@ -1504,7 +1505,17 @@ func (t *trackedStreamConn) IsAlive() bool {
 	return transport.IsStreamAlive(t.Conn)
 }
 
+// AcceptReverseStream lets an extra Entry worker feed authenticated reverse/direct streams into
+// the primary engine's shared idle pool (single forwarder listener set).
+func (e *Engine) AcceptReverseStream(stream net.Conn) {
+	e.pushIdleStream(stream)
+}
+
 func (e *Engine) pushIdleStream(stream net.Conn) {
+	if e.cfg.ReverseStreamSink != nil {
+		e.cfg.ReverseStreamSink(stream)
+		return
+	}
 	select {
 	case <-e.ctx.Done():
 		_ = stream.Close()

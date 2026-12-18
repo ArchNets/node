@@ -118,6 +118,7 @@ type TunnelInfo struct {
 	ExitXrayPort      int                      `json:"exit_xray_port,omitempty"`
 	ExitXrayUUID      string                   `json:"exit_xray_uuid,omitempty"`
 	Forwarders        []Forwarder              `json:"forwarders"`
+	Workers           []TunnelWorker           `json:"workers,omitempty"`
 	ScanCommand       *ScanCommand             `json:"scan_command,omitempty"`
 	SniSpoofingConfig *SniSpoofingConfig       `json:"sni_spoofing_config,omitempty"`
 	RestartTimestamp  int64                    `json:"restart_ts,omitempty"`
@@ -187,6 +188,17 @@ type XrayTunnelProtocol struct {
 	RealityPrivateKey string `json:"reality_private_key,omitempty"`
 	RealityPublicKey  string `json:"reality_public_key,omitempty"`
 	RealityShortId    string `json:"reality_short_id,omitempty"`
+}
+
+// TunnelWorker is an extra Entry-side carrier worker for heterogeneous Exit pool configs.
+type TunnelWorker struct {
+	Method         string             `json:"method"`
+	RelayConfig    *RelayTunnelConfig `json:"relay_config"`
+	LocalIP        string             `json:"local_ip,omitempty"`
+	RemoteIP       string             `json:"remote_ip,omitempty"`
+	EntryServerIPs []string           `json:"entry_server_ips,omitempty"`
+	ExitServerIP   string             `json:"exit_server_ip,omitempty"`
+	ExitServerIPs  []string           `json:"exit_server_ips,omitempty"`
 }
 
 // Forwarder represents a port forwarder configuration

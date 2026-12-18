@@ -11,6 +11,7 @@ import (
 	"github.com/archnets/node/core/relay"
 	"github.com/archnets/node/core/relay/routing"
 	"github.com/archnets/node/core/relay/telemetry"
+	"github.com/archnets/node/core/relay/transport"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -18,6 +19,8 @@ import (
 type RelayDriver struct {
 	mu             sync.Mutex
 	engines        map[int]*relay.Engine
+	extraEngines   map[int][]*relay.Engine
+	workerSigs     map[int]string
 	tunnelInfos    map[int]panel.TunnelInfo
 	lastErrors     map[int]string
 	unsentUpload   map[int]int64
@@ -32,6 +35,8 @@ type RelayDriver struct {
 func NewRelayDriver(logger *log.Entry) *RelayDriver {
 	return &RelayDriver{
 		engines:        make(map[int]*relay.Engine),
+		extraEngines:   make(map[int][]*relay.Engine),
+		workerSigs:     make(map[int]string),
 		tunnelInfos:    make(map[int]panel.TunnelInfo),
 		lastErrors:     make(map[int]string),
 		unsentUpload:   make(map[int]int64),
@@ -439,8 +444,11 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		OnBenchmarkCoord:    d.handleBenchmarkCoord,
 	}
 
-	// If existing engine is running and carrier settings are identical, update forwarders in-place without restarting
-	if old, ok := d.engines[t.Id]; ok && old != nil && old.IsAlive() && carrierSettingsEqual(old.Config(), cfg) {
+	workerSigRaw, _ := json.Marshal(t.Workers)
+	workerSig := string(workerSigRaw)
+
+	// If existing engine is running and carrier settings + workers are identical, update forwarders in-place without restarting
+	if old, ok := d.engines[t.Id]; ok && old != nil && old.IsAlive() && carrierSettingsEqual(old.Config(), cfg) && d.workerSigs[t.Id] == workerSig {
 		if forwardersEqual(old.Config().Forwarders, forwarderRules) {
 			return nil
 		}
@@ -455,12 +463,18 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		}
 	}
 
-	// Stop existing instance if running, harvesting any unsent traffic delta first
+	// Stop existing instance (and heterogeneous workers) if running, harvesting unsent traffic first.
 	if old, ok := d.engines[t.Id]; ok && old != nil {
 		d.harvestUnsentLocked(t.Id, old)
 		_ = old.Close()
 		delete(d.engines, t.Id)
 	}
+	for _, oldWorker := range d.extraEngines[t.Id] {
+		if oldWorker != nil {
+			_ = oldWorker.Close()
+		}
+	}
+	delete(d.extraEngines, t.Id)
 
 	eng := relay.NewEngine(cfg)
 	if err := eng.Start(); err != nil {
@@ -470,6 +484,21 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 
 	delete(d.lastErrors, t.Id)
 	d.engines[t.Id] = eng
+	d.workerSigs[t.Id] = workerSig
+	if t.Role == "entry" && len(t.Workers) > 0 {
+		var workers []*relay.Engine
+		for idx, w := range t.Workers {
+			wEng, wErr := d.startExtraEntryWorker(t, eng, cfg, w, idx)
+			if wErr != nil {
+				d.logger.WithFields(log.Fields{"tunnelId": t.Id, "worker": idx, "err": wErr}).Warn("[Relay] Failed to start extra Entry pool worker")
+				continue
+			}
+			workers = append(workers, wEng)
+		}
+		if len(workers) > 0 {
+			d.extraEngines[t.Id] = workers
+		}
+	}
 	d.logger.WithFields(log.Fields{
 		"tunnelId":  t.Id,
 		"role":      t.Role,
@@ -479,6 +508,119 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		"carrier":   carrierPort,
 	}).Info("[Relay] Native Go Relay Engine started")
 	return nil
+}
+
+func (d *RelayDriver) startExtraEntryWorker(t panel.TunnelInfo, primary *relay.Engine, base relay.Config, w panel.TunnelWorker, idx int) (*relay.Engine, error) {
+	wc := base
+	wc.TunnelID = t.Id*1000 + 900 + idx
+	wc.Role = "entry"
+	wc.Forwarders = nil
+	wc.ReverseStreamSink = primary.AcceptReverseStream
+	wc.OnProbeSample = nil
+	wc.OnPoolActive = nil
+	wc.OnBenchmarkCoord = nil
+	wc.EnableProbe = false
+	wc.ProbeIntervalMin = 0
+	wc.EntryServerIP = base.EntryServerIP
+	wc.EntryServerIPs = nil
+	wc.ExitServerIP = w.ExitServerIP
+	wc.ExitServerIPs = w.ExitServerIPs
+
+	rc := w.RelayConfig
+	if rc != nil {
+		if rc.Direction != "" {
+			wc.Direction = rc.Direction
+		}
+		tr := strings.ToLower(strings.TrimSpace(rc.Transport))
+		if tr == "" {
+			tr = strings.ToLower(strings.TrimSpace(w.Method))
+		}
+		if tr != "" {
+			wc.Transport = tr
+		}
+		if rc.CarrierPort > 0 {
+			wc.CarrierPort = rc.CarrierPort
+		}
+		if rc.Preset != "" {
+			wc.Preset = rc.Preset
+		}
+		wc.TCPNoDelay = rc.TCPNoDelay
+		wc.PCKFlags = rc.PCKFlags
+		wc.EdgeIP = rc.EdgeIP
+		wc.WSPath = rc.WSPath
+		wc.SimpleAuth = rc.SimpleAuth
+		wc.SNI = rc.SNI
+		wc.OriginIP = rc.OriginIP
+		wc.Password = rc.Password
+		wc.UseHalfDuplex = rc.UseHalfDuplex
+		wc.UseFisher = rc.UseFisher
+		if rc.FisherConnections > 0 {
+			wc.FisherConnections = rc.FisherConnections
+		}
+		wc.UseStripe = rc.UseStripe
+		if rc.StripeConnections > 0 {
+			wc.StripeConnections = rc.StripeConnections
+		}
+		wc.Encryption = rc.Encryption
+		wc.DownloadTransport = rc.DownloadTransport
+		if rc.DownloadCarrierPort > 0 {
+			wc.DownloadCarrierPort = rc.DownloadCarrierPort
+		}
+		if rc.MinHeldConnections > 0 {
+			wc.MinHeldConnections = rc.MinHeldConnections
+		}
+		wc.FloatingIPs = rc.FloatingIPs
+		wc.CertMode = rc.CertMode
+		wc.CertFile = rc.CertFile
+		wc.KeyFile = rc.KeyFile
+		wc.KCPDataShards = rc.KCPDataShards
+		wc.KCPParityShards = rc.KCPParityShards
+		wc.KCPMTU = rc.KCPMTU
+		wc.L3LocalIP = rc.L3LocalIP
+		wc.L3PeerIP = rc.L3PeerIP
+		wc.L3Iface = rc.L3Iface
+		wc.L3MTU = rc.L3MTU
+		wc.L3PrivatePort = rc.L3PrivatePort
+		wc.SpoofSrcIP = rc.SpoofSrcIP
+		wc.SpoofSrcPool = rc.SpoofSrcPool
+		wc.SpoofPeerSrcIP = rc.SpoofPeerSrcIP
+		wc.SpoofProfile = rc.SpoofProfile
+		wc.SpoofUplink = rc.SpoofUplink
+		wc.SpoofDownlink = rc.SpoofDownlink
+		wc.SpoofFakeTLS = rc.SpoofFakeTLS
+		wc.SpoofTTLJitter = rc.SpoofTTLJitter
+		wc.SpoofRandomDSCP = rc.SpoofRandomDSCP
+		wc.SpoofPortMin = rc.SpoofPortMin
+		wc.SpoofPortMax = rc.SpoofPortMax
+		wc.SpoofPadding = rc.SpoofPadding
+		wc.SpoofPaddingMax = rc.SpoofPaddingMax
+		wc.SpoofShufflePort = rc.SpoofShufflePort
+		wc.SpoofInterface = rc.SpoofInterface
+		if transport.GetTransportSpec(wc.Transport).NeedsTLSServerCfg && wc.SNI != "" {
+			nodeInfo := &panel.NodeInfo{
+				Id:   t.Id,
+				Type: "relay",
+				Protocol: &panel.Protocol{
+					SNI:             wc.SNI,
+					CertMode:        rc.CertMode,
+					CertFile:        rc.CertFile,
+					KeyFile:         rc.KeyFile,
+					CertDNSProvider: rc.CertDNSProvider,
+					CertDNSEnv:      rc.CertDNSEnv,
+				},
+			}
+			if certFile, keyFile, cErr := EnsureNodeCertificate(nodeInfo, "relay"); cErr == nil && certFile != "" && keyFile != "" {
+				wc.CertFile = certFile
+				wc.KeyFile = keyFile
+			}
+		}
+	}
+
+	eng := relay.NewEngine(wc)
+	if err := eng.Start(); err != nil {
+		return nil, err
+	}
+	return eng, nil
 }
 
 func forwardersEqual(a, b []routing.ForwarderRule) bool {
@@ -599,6 +741,13 @@ func (d *RelayDriver) Stop(tunnelId int) error {
 		delete(d.engines, tunnelId)
 		d.logger.WithField("tunnelId", tunnelId).Info("[Relay] Native Go Relay Engine stopped")
 	}
+	for _, w := range d.extraEngines[tunnelId] {
+		if w != nil {
+			_ = w.Close()
+		}
+	}
+	delete(d.extraEngines, tunnelId)
+	delete(d.workerSigs, tunnelId)
 	return nil
 }
 
@@ -611,7 +760,17 @@ func (d *RelayDriver) StopAll() {
 			engines[id] = eng
 		}
 	}
+	var extras []*relay.Engine
+	for _, list := range d.extraEngines {
+		for _, w := range list {
+			if w != nil {
+				extras = append(extras, w)
+			}
+		}
+	}
 	d.engines = make(map[int]*relay.Engine)
+	d.extraEngines = make(map[int][]*relay.Engine)
+	d.workerSigs = make(map[int]string)
 	d.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -622,6 +781,13 @@ func (d *RelayDriver) StopAll() {
 			_ = e.Close()
 			d.logger.WithField("tunnelId", tid).Info("RelayDriver: stopped engine instance")
 		}(id, eng)
+	}
+	for _, w := range extras {
+		wg.Add(1)
+		go func(e *relay.Engine) {
+			defer wg.Done()
+			_ = e.Close()
+		}(w)
 	}
 	wg.Wait()
 }
