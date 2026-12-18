@@ -289,6 +289,7 @@ type TunnelStatus struct {
 	TotalDownload         int64                   `json:"total_download"`
 	CurrentUploadBps      int64                   `json:"current_upload_bps,omitempty"`
 	CurrentDownloadBps    int64                   `json:"current_download_bps,omitempty"`
+	ActiveConnections     int64                   `json:"active_connections,omitempty"`
 	LastProbeUploadMbps   float64                 `json:"last_probe_upload_mbps,omitempty"`
 	LastProbeDownloadMbps float64                 `json:"last_probe_download_mbps,omitempty"`
 	ProbeStatus           string                  `json:"probe_status,omitempty"`

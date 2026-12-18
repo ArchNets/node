@@ -894,6 +894,7 @@ func (d *RelayDriver) CollectStats(t panel.TunnelInfo, pingLatency int, pingOnli
 		TotalDownload:         deltaDownload,
 		CurrentUploadBps:      curUpBps,
 		CurrentDownloadBps:    curDownBps,
+		ActiveConnections:     eng.Stats.ActiveConnections.Load(),
 		LastProbeUploadMbps:   lastProbeUp,
 		LastProbeDownloadMbps: lastProbeDown,
 		ProbeStatus:           probeStatus,
