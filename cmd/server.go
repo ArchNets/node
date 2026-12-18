@@ -188,9 +188,22 @@ func serverHandle(_ *cobra.Command, _ []string) {
 }
 
 func reload(config string, nodes **node.Node, xcore **core.XrayCore, tunnelCtrl **node.TunnelController) error {
+	// Load and fetch the new configuration BEFORE closing existing controllers. Closing first
+	// means a transient panel/network timeout during reload leaves the server completely offline
+	// with no protocol or tunnel controllers until the service is manually restarted.
+	newConf := conf.New()
+	if err := newConf.LoadFromPath(config); err != nil {
+		return err
+	}
+	p := panel.NewClientV2(&newConf.ApiConfig)
+	serverconfig, err := panel.GetServerConfig(p)
+	if err != nil {
+		log.WithField("err", err).Error("failed to get server configuration")
+		return err
+	}
+
 	// Preserve old reload channel so new core continues to receive signals
 	var oldReloadCh chan struct{}
-
 	if *xcore != nil {
 		oldReloadCh = (*xcore).ReloadCh
 	}
@@ -210,17 +223,6 @@ func reload(config string, nodes **node.Node, xcore **core.XrayCore, tunnelCtrl 
 	}()
 	stopWG.Wait()
 	if err := (*xcore).Close(); err != nil {
-		return err
-	}
-
-	newConf := conf.New()
-	if err := newConf.LoadFromPath(config); err != nil {
-		return err
-	}
-	p := panel.NewClientV2(&newConf.ApiConfig)
-	serverconfig, err := panel.GetServerConfig(p)
-	if err != nil {
-		log.WithField("err", err).Error("failed to get server configuration")
 		return err
 	}
 
