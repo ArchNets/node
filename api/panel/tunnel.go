@@ -43,32 +43,32 @@ type CoreConfig struct {
 
 // RelayTunnelConfig configures the Native Go Relay Engine
 type RelayTunnelConfig struct {
- Direction          string   `json:"direction,omitempty"` // "reverse" (default), "direct"
- Preset             string   `json:"preset,omitempty"`    // "turbo" (default), "balance", "aggressive"
-	Transport          string   `json:"transport"`            // "reverse-reality", "tls-reverse", "stealth", "ws-reverse", "wss-reverse", "quic-reverse"
-	CarrierPort        int      `json:"carrier_port"`         // Default: 443
-	SNI                string   `json:"sni,omitempty"`        // Default: "shariati.tums.ac.ir"
-	OriginIP           string   `json:"origin_ip,omitempty"`  // Auto-resolved from KnownIranOriginIPs if empty
-	Password           string   `json:"password"`             // Shared secret
-	UseHalfDuplex      bool     `json:"use_halfduplex"`               // Default: true
-	UseFisher          bool     `json:"use_fisher"`                   // Default: true
-	FisherConnections  int      `json:"fisher_connections"`           // Default: 3
-	UseStripe          bool     `json:"use_stripe,omitempty"`         // Multi-flow ConnectionStripe modifier
-	StripeConnections  int      `json:"stripe_connections,omitempty"` // Parallel Stripe lanes (2-16, default 4)
+	Direction           string   `json:"direction,omitempty"`             // "reverse" (default), "direct"
+	Preset              string   `json:"preset,omitempty"`                // "turbo" (default), "balance", "aggressive"
+	Transport           string   `json:"transport"`                       // "reverse-reality", "tls-reverse", "stealth", "ws-reverse", "wss-reverse", "quic-reverse"
+	CarrierPort         int      `json:"carrier_port"`                    // Default: 443
+	SNI                 string   `json:"sni,omitempty"`                   // Default: "shariati.tums.ac.ir"
+	OriginIP            string   `json:"origin_ip,omitempty"`             // Auto-resolved from KnownIranOriginIPs if empty
+	Password            string   `json:"password"`                        // Shared secret
+	UseHalfDuplex       bool     `json:"use_halfduplex"`                  // Default: true
+	UseFisher           bool     `json:"use_fisher"`                      // Default: true
+	FisherConnections   int      `json:"fisher_connections"`              // Default: 3
+	UseStripe           bool     `json:"use_stripe,omitempty"`            // Multi-flow ConnectionStripe modifier
+	StripeConnections   int      `json:"stripe_connections,omitempty"`    // Parallel Stripe lanes (2-16, default 4)
 	Encryption          string   `json:"encryption,omitempty"`            // Inner payload encryption: "", "stealth", "xor", "none"
 	DownloadTransport   string   `json:"download_transport,omitempty"`    // Asymmetric HalfDuplex download transport (e.g. "reverse-reality")
 	DownloadCarrierPort int      `json:"download_carrier_port,omitempty"` // Asymmetric HalfDuplex download port (default: 443)
-	MinHeldConnections int      `json:"min_held_connections"`         // Default: 8
-	FloatingIPs        []string `json:"floating_ips,omitempty"`
-	EntryOverrideIP    string   `json:"entry_override_ip,omitempty"`
-	ExitOverrideIP     string   `json:"exit_override_ip,omitempty"`
-	EnableProbe        bool     `json:"enable_probe"`       // Default: true
-	ProbeIntervalMin   int      `json:"probe_interval_min"` // Default: 30
-	CertMode           string   `json:"cert_mode,omitempty"`
-	CertFile           string   `json:"cert_file,omitempty"`
-	KeyFile            string   `json:"key_file,omitempty"`
-	CertDNSProvider    string   `json:"cert_dns_provider,omitempty"`
-	CertDNSEnv         string   `json:"cert_dns_env,omitempty"`
+	MinHeldConnections  int      `json:"min_held_connections"`            // Default: 8
+	FloatingIPs         []string `json:"floating_ips,omitempty"`
+	EntryOverrideIP     string   `json:"entry_override_ip,omitempty"`
+	ExitOverrideIP      string   `json:"exit_override_ip,omitempty"`
+	EnableProbe         bool     `json:"enable_probe"`       // Default: true
+	ProbeIntervalMin    int      `json:"probe_interval_min"` // Default: 30
+	CertMode            string   `json:"cert_mode,omitempty"`
+	CertFile            string   `json:"cert_file,omitempty"`
+	KeyFile             string   `json:"key_file,omitempty"`
+	CertDNSProvider     string   `json:"cert_dns_provider,omitempty"`
+	CertDNSEnv          string   `json:"cert_dns_env,omitempty"`
 	// Protocol-specific fine-tuning knobs (BackPack compatibility)
 	TCPNoDelay       *bool    `json:"tcp_nodelay,omitempty"`
 	PCKFlags         []string `json:"pck_flags,omitempty"`
@@ -112,6 +112,7 @@ type TunnelInfo struct {
 	RelayConfig       *RelayTunnelConfig       `json:"relay_config,omitempty"`
 	XrayConfig        *XrayTunnelProtocol      `json:"xray_config,omitempty"`
 	XrayReverseConfig *XrayReverseTunnelConfig `json:"xray_reverse_config,omitempty"`
+	EntryServerIPs    []string                 `json:"entry_server_ips,omitempty"`
 	ExitServerIP      string                   `json:"exit_server_ip,omitempty"`
 	ExitServerIPs     []string                 `json:"exit_server_ips,omitempty"`
 	ExitXrayPort      int                      `json:"exit_xray_port,omitempty"`
@@ -203,18 +204,18 @@ type Forwarder struct {
 
 // ScanCommand is sent by the backend when an SNI/Method benchmark sweep or instant probe is requested
 type ScanCommand struct {
-	ScanMode       string   `json:"scan_mode,omitempty"`   // "hospital", "sni", "methods"
+	ScanMode       string   `json:"scan_mode,omitempty"` // "hospital", "sni", "methods"
 	TargetServerId int64    `json:"target_server_id,omitempty"`
 	TargetExitIP   string   `json:"target_exit_ip,omitempty"`
 	CustomSNIs     []string `json:"custom_snis,omitempty"` // Optional custom SNI list
-	ProbeNow    bool     `json:"probe_now,omitempty"`   // Trigger immediate bandwidth probe
-	Protocol    string   `json:"protocol"`              // Legacy / transport filter
-	TcpTestPort int      `json:"tcp_test_port"`
-	UdpTestPort int      `json:"udp_test_port"`
-	StartTime   int64    `json:"start_time"`
-	Signal      string   `json:"signal,omitempty"` // cancel, pause (empty = run)
-	ResumeFrom  int      `json:"resume_from,omitempty"`
-	ResumePhase string   `json:"resume_phase,omitempty"`
+	ProbeNow       bool     `json:"probe_now,omitempty"`   // Trigger immediate bandwidth probe
+	Protocol       string   `json:"protocol"`              // Legacy / transport filter
+	TcpTestPort    int      `json:"tcp_test_port"`
+	UdpTestPort    int      `json:"udp_test_port"`
+	StartTime      int64    `json:"start_time"`
+	Signal         string   `json:"signal,omitempty"` // cancel, pause (empty = run)
+	ResumeFrom     int      `json:"resume_from,omitempty"`
+	ResumePhase    string   `json:"resume_phase,omitempty"`
 }
 
 // ScanResultItem represents a single SNI or method benchmark result

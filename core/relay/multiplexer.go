@@ -26,34 +26,33 @@ var (
 
 // DemuxTarget holds registration info for a tunnel engine attached to a shared carrier port.
 type DemuxTarget struct {
-	TunnelID     int
-	ExitServerIP string
-	ExitServerIPs []string
-	FloatingIPs  []string
-	Transport    string
-	Password     string
-	SNI          string
-	OriginIP     string
-	WSPath       string
-	TargetFwd    int64
-	Handler      func(net.Conn)
-	UserFwdFn    func(net.Conn, uint16)
+	TunnelID       int
+	EntryServerIP  string
+	EntryServerIPs []string
+	ExitServerIP   string
+	ExitServerIPs  []string
+	FloatingIPs    []string
+	Transport      string
+	Password       string
+	SNI            string
+	OriginIP       string
+	WSPath         string
+	TargetFwd      int64
+	Handler        func(net.Conn)
+	UserFwdFn      func(net.Conn, uint16)
 }
 
 func (t *DemuxTarget) matchesPeerIP(peerIP string) bool {
 	if peerIP == "" {
 		return false
 	}
-	if t.ExitServerIP != "" && strings.TrimSpace(t.ExitServerIP) == peerIP {
-		return true
-	}
-	for _, ip := range t.ExitServerIPs {
-		if strings.TrimSpace(ip) == peerIP {
-			return true
-		}
-	}
-	for _, fip := range t.FloatingIPs {
-		if strings.TrimSpace(fip) == peerIP {
+	candidates := make([]string, 0, 2+len(t.EntryServerIPs)+len(t.ExitServerIPs)+len(t.FloatingIPs))
+	candidates = append(candidates, t.EntryServerIP, t.ExitServerIP)
+	candidates = append(candidates, t.EntryServerIPs...)
+	candidates = append(candidates, t.ExitServerIPs...)
+	candidates = append(candidates, t.FloatingIPs...)
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate) == peerIP {
 			return true
 		}
 	}
@@ -63,14 +62,14 @@ func (t *DemuxTarget) matchesPeerIP(peerIP string) bool {
 // CarrierPortDemuxer manages a single master OS listener on a given port (e.g. 443)
 // and multiplexes incoming carrier connections across multiple registered tunnel engines.
 type CarrierPortDemuxer struct {
-	port      int
-	ln        net.Listener
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	mu        sync.RWMutex
-	targets   map[int]*DemuxTarget // tunnelID -> target
-	logger    *log.Entry
+	port    int
+	ln      net.Listener
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	mu      sync.RWMutex
+	targets map[int]*DemuxTarget // tunnelID -> target
+	logger  *log.Entry
 }
 
 func newCarrierPortDemuxer(ctx context.Context, listenIP string, port int, logger *log.Entry) (*CarrierPortDemuxer, error) {
@@ -492,18 +491,20 @@ func RegisterSharedCarrier(ctx context.Context, listenIP string, cfg Config, han
 	}
 
 	target := &DemuxTarget{
-		TunnelID:      cfg.TunnelID,
-		ExitServerIP:  cfg.ExitServerIP,
-		ExitServerIPs: cfg.ExitServerIPs,
-		FloatingIPs:   cfg.FloatingIPs,
-		Transport:    cfg.Transport,
-		Password:     cfg.Password,
-		SNI:          cfg.SNI,
-		OriginIP:     cfg.OriginIP,
-		WSPath:       cfg.WSPath,
-		TargetFwd:    targetFwd,
-		Handler:      handler,
-		UserFwdFn:    userFwdFn,
+		TunnelID:       cfg.TunnelID,
+		EntryServerIP:  cfg.EntryServerIP,
+		EntryServerIPs: cfg.EntryServerIPs,
+		ExitServerIP:   cfg.ExitServerIP,
+		ExitServerIPs:  cfg.ExitServerIPs,
+		FloatingIPs:    cfg.FloatingIPs,
+		Transport:      cfg.Transport,
+		Password:       cfg.Password,
+		SNI:            cfg.SNI,
+		OriginIP:       cfg.OriginIP,
+		WSPath:         cfg.WSPath,
+		TargetFwd:      targetFwd,
+		Handler:        handler,
+		UserFwdFn:      userFwdFn,
 	}
 
 	demuxer.addTarget(target)

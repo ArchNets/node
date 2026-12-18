@@ -15,78 +15,79 @@ import (
 	"sync/atomic"
 	"time"
 
+	quic "github.com/apernet/quic-go"
 	"github.com/archnets/node/core/relay/routing"
 	"github.com/archnets/node/core/relay/telemetry"
 	"github.com/archnets/node/core/relay/transport"
-	quic "github.com/apernet/quic-go"
 	log "github.com/sirupsen/logrus"
 )
 
 // Config configures a Native Go Relay Engine instance for either Entry (Iran) or Exit (Kharej).
 type Config struct {
-	TunnelID           int
-	Role               string // "entry" or "exit"
-	Direction          string // "reverse" (default) or "direct"
-	Preset             string // "turbo" (default), "balance", "aggressive"
-	Transport          string // "reverse-reality", "tls-reverse", etc.
-	CarrierPort        int    // Default: 443
-	ListenIP           string // Default: "0.0.0.0"
-	DialSourceIP       string // Optional source IP to bind when dialing (e.g. multi-IP server)
-	EntryServerIP      string // Entry public IP (dialed by Exit)
-	ExitServerIP       string // Optional Exit public IP (whitelist on Entry)
-	ExitServerIPs      []string // Optional Exit pool member IP allowlist (uniform exit-pool tunnels)
-	TargetIP           string // Default: "127.0.0.1" on Exit
-	SNI                string // Camouflage SNI domain
-	OriginIP           string // Resolved camouflage origin IP
-	Password           string // Shared authentication secret
-	UseHalfDuplex      bool   // Default: true
-	UseFisher          bool   // Default: true
-	FisherConnections  int    // Default: 3
-	UseStripe          bool   // Multi-flow ConnectionStripe modifier (stripes stream across N parallel connections)
-	StripeConnections  int    // Number of parallel Stripe lanes (2-16, default 4)
-	Encryption          string // Inner payload mode for stream carriers: "", "stealth", "xor", "none"
-	DownloadTransport   string // Optional asymmetric HalfDuplex download transport (e.g. "reverse-reality" paired with Upload "rtmp")
-	DownloadCarrierPort int    // Optional asymmetric HalfDuplex download carrier port (defaults to 443 when DownloadTransport is set)
-	MinHeldConnections int    // Default: 8
-	FloatingIPs        []string
-	EnableProbe        bool
-	ProbeIntervalMin   int
-	CertMode           string
-	CertFile           string
-	KeyFile            string
-	TCPNoDelay         *bool
-	PCKFlags           []string
-	EdgeIP             string
-	WSPath             string
-	SimpleAuth         bool
-	KCPDataShards      int
-	KCPParityShards    int
-	KCPMTU             int
-	L3LocalIP          string
-	L3PeerIP           string
-	L3Iface            string
-	L3MTU              int
-	L3PrivatePort      int
-	SpoofSrcIP         string
-	SpoofSrcPool       []string
-	SpoofPeerSrcIP     string
-	SpoofProfile       string
-	SpoofUplink        string
-	SpoofDownlink      string
-	SpoofFakeTLS       bool
-	SpoofTTLJitter     bool
-	SpoofRandomDSCP    bool
-	SpoofPortMin       int
-	SpoofPortMax       int
-	SpoofPadding       bool
-	SpoofPaddingMax    int
-	SpoofShufflePort   bool
-	SpoofInterface     string
-	Forwarders         []routing.ForwarderRule
-	Logger             *log.Entry
-	OnProbeSample      func(tunnelID int, sample *telemetry.BandwidthSample)
-	OnPoolActive       func(tunnelID int)
-	OnBenchmarkCoord   func(tunnelID int, stream net.Conn)
+	TunnelID            int
+	Role                string   // "entry" or "exit"
+	Direction           string   // "reverse" (default) or "direct"
+	Preset              string   // "turbo" (default), "balance", "aggressive"
+	Transport           string   // "reverse-reality", "tls-reverse", etc.
+	CarrierPort         int      // Default: 443
+	ListenIP            string   // Default: "0.0.0.0"
+	DialSourceIP        string   // Optional source IP to bind when dialing (e.g. multi-IP server)
+	EntryServerIP       string   // Entry public IP (dialed by Exit)
+	EntryServerIPs      []string // Optional Entry pool member IPs / allowlist / dial targets
+	ExitServerIP        string   // Optional Exit public IP (whitelist on Entry)
+	ExitServerIPs       []string // Optional Exit pool member IP allowlist / dial targets
+	TargetIP            string   // Default: "127.0.0.1" on Exit
+	SNI                 string   // Camouflage SNI domain
+	OriginIP            string   // Resolved camouflage origin IP
+	Password            string   // Shared authentication secret
+	UseHalfDuplex       bool     // Default: true
+	UseFisher           bool     // Default: true
+	FisherConnections   int      // Default: 3
+	UseStripe           bool     // Multi-flow ConnectionStripe modifier (stripes stream across N parallel connections)
+	StripeConnections   int      // Number of parallel Stripe lanes (2-16, default 4)
+	Encryption          string   // Inner payload mode for stream carriers: "", "stealth", "xor", "none"
+	DownloadTransport   string   // Optional asymmetric HalfDuplex download transport (e.g. "reverse-reality" paired with Upload "rtmp")
+	DownloadCarrierPort int      // Optional asymmetric HalfDuplex download carrier port (defaults to 443 when DownloadTransport is set)
+	MinHeldConnections  int      // Default: 8
+	FloatingIPs         []string
+	EnableProbe         bool
+	ProbeIntervalMin    int
+	CertMode            string
+	CertFile            string
+	KeyFile             string
+	TCPNoDelay          *bool
+	PCKFlags            []string
+	EdgeIP              string
+	WSPath              string
+	SimpleAuth          bool
+	KCPDataShards       int
+	KCPParityShards     int
+	KCPMTU              int
+	L3LocalIP           string
+	L3PeerIP            string
+	L3Iface             string
+	L3MTU               int
+	L3PrivatePort       int
+	SpoofSrcIP          string
+	SpoofSrcPool        []string
+	SpoofPeerSrcIP      string
+	SpoofProfile        string
+	SpoofUplink         string
+	SpoofDownlink       string
+	SpoofFakeTLS        bool
+	SpoofTTLJitter      bool
+	SpoofRandomDSCP     bool
+	SpoofPortMin        int
+	SpoofPortMax        int
+	SpoofPadding        bool
+	SpoofPaddingMax     int
+	SpoofShufflePort    bool
+	SpoofInterface      string
+	Forwarders          []routing.ForwarderRule
+	Logger              *log.Entry
+	OnProbeSample       func(tunnelID int, sample *telemetry.BandwidthSample)
+	OnPoolActive        func(tunnelID int)
+	OnBenchmarkCoord    func(tunnelID int, stream net.Conn)
 }
 
 type pooledStream struct {
@@ -108,16 +109,16 @@ type udpForwarderEntry struct {
 }
 
 type Engine struct {
-	cfg           Config
-	Stats         *telemetry.Stats
-	ctx           context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
-	mu            sync.Mutex
-	carrierLn      net.Listener
-	quicLn         *quic.Listener
-	quicUDPConn    *net.UDPConn
-	udpCarrierLn   *transport.UDPCarrierListener
+	cfg              Config
+	Stats            *telemetry.Stats
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	mu               sync.Mutex
+	carrierLn        net.Listener
+	quicLn           *quic.Listener
+	quicUDPConn      *net.UDPConn
+	udpCarrierLn     *transport.UDPCarrierListener
 	activeQuicShards [carrierShardCount]*quic.Conn
 	quicShardMu      [carrierShardCount]sync.Mutex
 	quicShardRR      atomic.Uint64
@@ -134,25 +135,25 @@ type Engine struct {
 	l3TunDev         *transport.L3TUNDevice
 	l3RawConn        net.PacketConn
 	l3PeerAddr       atomic.Pointer[net.UDPAddr]
-	tcpListeners   []net.Listener
-	udpListeners  []*net.UDPConn
-	hdMatcher     *transport.HalfDuplexMatcher
-	stripeAsm     *transport.StripeAssembler
-	tlsServerCfg  *tls.Config
-	idlePoolMu      sync.Mutex
-	idlePool        []pooledStream
-	idlePoolMax     int
-	idlePoolAvailCh chan struct{}
-	replenishCh     chan struct{}
-	idleWaiters   atomic.Int64
-	idleStreams   sync.Map // Tracks net.Conn -> struct{}{} currently waiting for routing header on Exit
-	activeStreams sync.Map
-	alive         atomic.Bool
-	lastDialLog   atomic.Int64
-	carrierFwd    atomic.Int64
-	l3DuplexGen   atomic.Uint64
-	forwarderRules atomic.Pointer[[]routing.ForwarderRule]
-	logger        *log.Entry
+	tcpListeners     []net.Listener
+	udpListeners     []*net.UDPConn
+	hdMatcher        *transport.HalfDuplexMatcher
+	stripeAsm        *transport.StripeAssembler
+	tlsServerCfg     *tls.Config
+	idlePoolMu       sync.Mutex
+	idlePool         []pooledStream
+	idlePoolMax      int
+	idlePoolAvailCh  chan struct{}
+	replenishCh      chan struct{}
+	idleWaiters      atomic.Int64
+	idleStreams      sync.Map // Tracks net.Conn -> struct{}{} currently waiting for routing header on Exit
+	activeStreams    sync.Map
+	alive            atomic.Bool
+	lastDialLog      atomic.Int64
+	carrierFwd       atomic.Int64
+	l3DuplexGen      atomic.Uint64
+	forwarderRules   atomic.Pointer[[]routing.ForwarderRule]
+	logger           *log.Entry
 }
 
 // NewEngine initializes a new Relay Engine instance.
@@ -543,8 +544,8 @@ func (e *Engine) startEntry() error {
 	}
 
 	if e.isDirect() {
-		if e.cfg.ExitServerIP == "" {
-			return fmt.Errorf("direct relay engine on entry requires ExitServerIP")
+		if e.cfg.ExitServerIP == "" && len(e.cfg.ExitServerIPs) == 0 {
+			return fmt.Errorf("direct relay engine on entry requires ExitServerIP or ExitServerIPs")
 		}
 		e.wg.Add(1)
 		go e.exitPoolLoop()
@@ -1471,7 +1472,9 @@ func (t *trackedStreamConn) WriteTCPConn() *net.TCPConn {
 }
 
 func (t *trackedStreamConn) DrainPrefixTo(w io.Writer) (int64, error) {
-	if drainer, ok := t.Conn.(interface{ DrainPrefixTo(io.Writer) (int64, error) }); ok {
+	if drainer, ok := t.Conn.(interface {
+		DrainPrefixTo(io.Writer) (int64, error)
+	}); ok {
 		return drainer.DrainPrefixTo(w)
 	}
 	return 0, nil
@@ -1979,8 +1982,8 @@ func (e *Engine) startExit() error {
 		return e.startCarrierListener(listenIP)
 	}
 
-	if e.cfg.EntryServerIP == "" && len(e.cfg.FloatingIPs) == 0 {
-		return fmt.Errorf("exit relay engine requires EntryServerIP")
+	if e.cfg.EntryServerIP == "" && len(e.cfg.EntryServerIPs) == 0 && len(e.cfg.FloatingIPs) == 0 {
+		return fmt.Errorf("exit relay engine requires EntryServerIP or EntryServerIPs")
 	}
 
 	e.wg.Add(1)
@@ -2348,7 +2351,9 @@ func (e *Engine) dialStreamTransport(tr string, port int, stripe bool) (net.Conn
 			fisher := transport.NewFisherDialer(e.cfg.FisherConnections)
 			return fisher.DialContext(e.ctx, dialTCP)
 		}
-		return dialTCP(e.ctx, 0)
+		// Rotate across multi-target pools so a dead exit/entry does not pin all dials.
+		idx := int(time.Now().UnixNano() % int64(len(candidates)))
+		return dialTCP(e.ctx, idx)
 	}
 
 	dialBaseStream := func() (net.Conn, error) {
@@ -2387,12 +2392,28 @@ func (e *Engine) targetDialIPs() []string {
 		return []string{e.cfg.EdgeIP}
 	}
 	if e.isDirect() {
+		var ips []string
 		if e.cfg.ExitServerIP != "" {
-			return []string{e.cfg.ExitServerIP}
+			ips = append(ips, e.cfg.ExitServerIP)
 		}
-		return nil
+		for _, ip := range e.cfg.ExitServerIPs {
+			ip = strings.TrimSpace(ip)
+			if ip != "" && !containsString(ips, ip) {
+				ips = append(ips, ip)
+			}
+		}
+		return ips
 	}
 	return e.targetEntryIPs()
+}
+
+func containsString(list []string, value string) bool {
+	for _, item := range list {
+		if item == value {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) targetEntryIPs() []string {
@@ -2400,9 +2421,15 @@ func (e *Engine) targetEntryIPs() []string {
 	if e.cfg.EntryServerIP != "" {
 		ips = append(ips, e.cfg.EntryServerIP)
 	}
+	for _, ip := range e.cfg.EntryServerIPs {
+		ip = strings.TrimSpace(ip)
+		if ip != "" && !containsString(ips, ip) {
+			ips = append(ips, ip)
+		}
+	}
 	for _, fip := range e.cfg.FloatingIPs {
 		trimmed := strings.TrimSpace(fip)
-		if trimmed != "" && trimmed != e.cfg.EntryServerIP {
+		if trimmed != "" && !containsString(ips, trimmed) {
 			ips = append(ips, trimmed)
 		}
 	}
@@ -2433,6 +2460,7 @@ func (e *Engine) isAllowedCarrierPeer(remoteAddr net.Addr) bool {
 		if e.cfg.EntryServerIP != "" {
 			expectedIPs = append(expectedIPs, e.cfg.EntryServerIP)
 		}
+		expectedIPs = append(expectedIPs, e.cfg.EntryServerIPs...)
 	} else {
 		if e.cfg.ExitServerIP != "" {
 			expectedIPs = append(expectedIPs, e.cfg.ExitServerIP)
