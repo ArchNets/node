@@ -113,6 +113,7 @@ func (c *IPsecController) Start() error {
 
 	// Create and start IPsec core
 	c.ipsecCore = vCore.NewIPsecCore(cfg)
+	c.ipsecCore.SetLimiter(c.limiter)
 	c.ipsecCore.SetAliveList(aliveList)
 	c.ipsecCore.DropICMPUnreachable = c.info.Protocol.DropICMPUnreachable
 

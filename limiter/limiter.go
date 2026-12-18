@@ -315,6 +315,22 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, noSSUDP bool) (Bucket *r
 	return l.CheckLimitWithDestination(taguuid, ip, "", noSSUDP)
 }
 
+// RefreshPoolSlot keeps an already-admitted long-lived tunnel session counted in the shared
+// capacity group. VPN-style protocols (WireGuard/IPsec/OpenVPN) do not call CheckLimit per flow, so
+// without this the 90s unique-IP TTL would forget active clients and undercount them.
+func (l *Limiter) RefreshPoolSlot(ip string) {
+	if l == nil || l.cap == nil {
+		return
+	}
+	ip = strings.TrimPrefix(strings.TrimSpace(ip), "::ffff:")
+	if ip == "" {
+		return
+	}
+	now := time.Now()
+	l.cap.record(ip, now)
+	l.cap.recalcIfDue(now)
+}
+
 func (l *Limiter) CheckLimitWithDestination(taguuid string, ip string, destination string, noSSUDP bool) (Bucket *ratelimit.Bucket, Reject bool) {
 	// SOCKS/HTTP inbounds are admin-only routing — bypass all limits
 	if l.Nodetype == "socks" || l.Nodetype == "http" {

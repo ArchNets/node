@@ -51,6 +51,8 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 		security = "tls"
 	case "hysteria", "hysteria2":
 		security = "tls"
+	case "anytls", "naive":
+		security = "tls"
 	default:
 		security = ""
 	}

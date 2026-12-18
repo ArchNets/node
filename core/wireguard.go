@@ -36,6 +36,7 @@ type WireGuardCore struct {
 	keyToPeer  sync.Map // map[string]*WireGuardPeer (key: PublicKey.String())
 	users      *WGUserMap
 	limiterRef *limiter.Limiter
+	admission  *wgAdmission
 	running    atomic.Bool
 
 	// Traffic accounting
@@ -135,6 +136,7 @@ func NewWireGuardCore(tag string, port int, address string, interfaceName string
 		lastPeerStats: make(map[string]*peerStats),
 		TProxyPort:    0,
 	}
+	core.admission = newWGAdmission(nil, tag, core.removeAdmissionPeer, core.restoreAdmissionPeer)
 
 	return core, nil
 }
@@ -324,6 +326,9 @@ func (w *WireGuardCore) DelUsers(users []panel.UserInfo) {
 				assignedIP = wgPeer.IP
 				pubStr := wgPeer.PublicKey.String()
 				w.keyToPeer.Delete(pubStr)
+				if w.admission != nil {
+					w.admission.Forget(pubStr)
+				}
 				removedPubKeys = append(removedPubKeys, pubStr)
 				removedPeers = append(removedPeers, wgtypes.PeerConfig{
 					PublicKey: wgPeer.PublicKey,
@@ -456,6 +461,44 @@ func (w *WireGuardCore) GetOnlineUsers() []panel.OnlineUser {
 // SetLimiter sets the limiter reference for device/speed limiting
 func (w *WireGuardCore) SetLimiter(l *limiter.Limiter) {
 	w.limiterRef = l
+	if w.admission == nil {
+		w.admission = newWGAdmission(l, w.Tag, w.removeAdmissionPeer, w.restoreAdmissionPeer)
+		return
+	}
+	w.admission.limiter = l
+}
+
+func (w *WireGuardCore) removeAdmissionPeer(pubKey string) error {
+	if w.wgClient == nil {
+		return nil
+	}
+	key, err := wgtypes.ParseKey(pubKey)
+	if err != nil {
+		return err
+	}
+	return w.wgClient.ConfigureDevice(w.InterfaceName, wgtypes.Config{
+		Peers: []wgtypes.PeerConfig{{PublicKey: key, Remove: true}},
+	})
+}
+
+func (w *WireGuardCore) restoreAdmissionPeer(pubKey string) error {
+	if w.wgClient == nil {
+		return nil
+	}
+	val, ok := w.keyToPeer.Load(pubKey)
+	if !ok {
+		return fmt.Errorf("unknown peer %s", pubKey)
+	}
+	peer := val.(*WireGuardPeer)
+	keepalive := 25 * time.Second
+	return w.wgClient.ConfigureDevice(w.InterfaceName, wgtypes.Config{
+		Peers: []wgtypes.PeerConfig{{
+			PublicKey:                   peer.PublicKey,
+			AllowedIPs:                  peer.AllowedIPs,
+			ReplaceAllowedIPs:           true,
+			PersistentKeepaliveInterval: &keepalive,
+		}},
+	})
 }
 
 // SetTProxyConfig sets the local Xray port to route traffic to, subnet, and routing options
@@ -536,6 +579,9 @@ func (w *WireGuardCore) updatePeers() error {
 
 	w.peers.Range(func(key, value interface{}) bool {
 		peer := value.(*WireGuardPeer)
+		if w.admission != nil && w.admission.IsBlocked(peer.PublicKey.String()) {
+			return true
+		}
 		peerConfigs = append(peerConfigs, wgtypes.PeerConfig{
 			PublicKey:  peer.PublicKey,
 			AllowedIPs: peer.AllowedIPs,
@@ -686,10 +732,12 @@ func (w *WireGuardCore) collectStats() {
 		// Find the user ID for this peer in O(1) time
 		var uid int
 		var assignedIP string
+		var peerUUID string
 		if val, ok := w.keyToPeer.Load(peer.PublicKey.String()); ok {
 			wgPeer := val.(*WireGuardPeer)
 			uid = wgPeer.UID
 			assignedIP = wgPeer.IP
+			peerUUID = wgPeer.UUID
 		}
 
 		if uid == 0 {
@@ -747,6 +795,24 @@ func (w *WireGuardCore) collectStats() {
 		}
 		lastStats.LastHandshake = peer.LastHandshakeTime
 
+		// Entry-pool capacity gate: admit new sessions up to max_clients and keep active
+		// sessions counted in the shared capacity group.
+		if w.admission != nil {
+			active := time.Since(peer.LastHandshakeTime) <= wgOnlineActiveWindow || downloadDelta+uploadDelta > 0
+			if (!peer.LastHandshakeTime.IsZero() && active) || w.admission.HasAdmitted(peerKey) || w.admission.IsBlocked(peerKey) {
+				checkIP := clientEndpointIP
+				if checkIP == "" || checkIP == "127.0.0.1" || checkIP == "::1" {
+					checkIP = assignedIP
+				}
+				if !w.admission.Allow(peerKey, peerUUID, checkIP, active) {
+					continue
+				}
+				if active {
+					w.admission.Refresh(checkIP)
+				}
+			}
+		}
+
 		// Add to traffic counter
 		if w.traffic[uid] == nil {
 			w.traffic[uid] = &UserTraffic{}
@@ -755,6 +821,10 @@ func (w *WireGuardCore) collectStats() {
 		w.traffic[uid].Upload += uploadDelta
 	}
 	w.trafficMu.Unlock()
+
+	if w.admission != nil {
+		w.admission.Sweep(time.Now())
+	}
 
 	if newlyActive && w.OnPeerActive != nil {
 		go w.OnPeerActive()

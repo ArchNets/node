@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/archnets/node/api/panel"
+	"github.com/archnets/node/common/format"
 	"github.com/archnets/node/core/relay/routing"
+	"github.com/archnets/node/limiter"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -57,6 +59,7 @@ type IPsecCore struct {
 	users       map[int]*IPsecUser    // key: subscription ID
 	usersByName map[string]*IPsecUser // key: EAP/CHAP username
 	aliveList   map[int]int           // global active device counts by UID from panel
+	limiterRef  *limiter.Limiter
 
 	// Traffic accounting
 	trafficMu        sync.Mutex
@@ -97,6 +100,14 @@ func NewIPsecCore(cfg IPsecConfig) *IPsecCore {
 		lastSasStats:     make(map[string]*sasStats),
 		lastOnlineCounts: make(map[int]int),
 	}
+}
+
+// SetLimiter attaches the pool capacity limiter used to reject new SAs above max_clients.
+func (c *IPsecCore) SetLimiter(l *limiter.Limiter) {
+	if c == nil {
+		return
+	}
+	c.limiterRef = l
 }
 
 // SetAliveList updates the global per-UID active device counts fetched from the panel.
@@ -1690,6 +1701,7 @@ func (c *IPsecCore) processSasStats(sas []parsedSA) []parsedSA {
 	onlineSeen := make(map[string]bool)
 	onlineList := make([]panel.OnlineUser, 0, len(sas))
 	newLocalCounts := make(map[int]int)
+	capRejected := make([]parsedSA, 0)
 
 	for _, sa := range sas {
 		statKey := sa.SAKey
@@ -1711,6 +1723,28 @@ func (c *IPsecCore) processSasStats(sas []parsedSA) []parsedSA {
 			RegisterTunnelUser(sa.VirtualIP, uid, uuid, limiterTag)
 			if realIP != "" && realIP != "127.0.0.1" && realIP != "::1" {
 				UpdateTunnelUserEndpoint(sa.VirtualIP, realIP)
+			}
+		}
+
+		// Enforce the pool capacity cap for new SAs and keep active sessions counted in the
+		// shared capacity group (IPsec has no per-flow CheckLimit hook).
+		if c.limiterRef != nil {
+			checkIP := realIP
+			if checkIP == "" || checkIP == "127.0.0.1" || checkIP == "::1" {
+				if sa.VirtualIP != "" {
+					checkIP = sa.VirtualIP
+				} else {
+					checkIP = sa.RemoteIP
+				}
+			}
+			if checkIP != "" {
+				if !existedKeys[statKey] {
+					if _, reject := c.limiterRef.CheckLimit(format.UserTag(limiterTag, uuid), checkIP, true); reject {
+						capRejected = append(capRejected, sa)
+					}
+				} else {
+					c.limiterRef.RefreshPoolSlot(checkIP)
+				}
 			}
 		}
 
@@ -1788,7 +1822,11 @@ func (c *IPsecCore) processSasStats(sas []parsedSA) []parsedSA {
 	}
 	c.trafficMu.Unlock()
 
-	return findExcessDeviceSAsWithGlobal(sas, deviceLimits, usernameToUID, aliveCopy, prevLocalCounts, existedKeys)
+	excess := findExcessDeviceSAsWithGlobal(sas, deviceLimits, usernameToUID, aliveCopy, prevLocalCounts, existedKeys)
+	if len(capRejected) > 0 {
+		excess = append(excess, capRejected...)
+	}
+	return excess
 }
 
 // parseL2TPOnlineUsers reads the PPP user-to-interface map and collects

@@ -101,6 +101,7 @@ type AmneziaWGCore struct {
 	keyToPeer  sync.Map // map[string]*WireGuardPeer (key: PublicKey.String())
 	users      *WGUserMap
 	limiterRef *limiter.Limiter
+	admission  *wgAdmission
 	running    atomic.Bool
 
 	// Traffic accounting
@@ -196,6 +197,7 @@ func NewAmneziaWGCore(tag string, port int, address string, interfaceName string
 		traffic:       make(map[int]*UserTraffic),
 		lastPeerStats: make(map[string]*peerStats),
 	}
+	core.admission = newWGAdmission(nil, tag, core.removeAdmissionPeer, core.restoreAdmissionPeer)
 
 	return core, nil
 }
@@ -421,6 +423,9 @@ func (w *AmneziaWGCore) DelUsers(users []panel.UserInfo) {
 						UnregisterTunnelUserIfTag(wgPeer.IP, w.Tag)
 					}
 					w.keyToPeer.Delete(pubKeyStr)
+					if w.admission != nil {
+						w.admission.Forget(pubKeyStr)
+					}
 				}
 			}
 			w.peers.Delete(uuid)
@@ -1052,10 +1057,12 @@ func (w *AmneziaWGCore) collectStats() {
 		// Find user by public key in O(1) time
 		var uid int
 		var assignedIP string
+		var peerUUID string
 		if val, ok := w.keyToPeer.Load(pubKey); ok {
 			peer := val.(*WireGuardPeer)
 			uid = peer.UID
 			assignedIP = peer.IP
+			peerUUID = peer.UUID
 		}
 
 		if uid == 0 {
@@ -1112,6 +1119,22 @@ func (w *AmneziaWGCore) collectStats() {
 			lastStats.LastHandshake = lastHandshakeTime
 		}
 
+		if w.admission != nil {
+			active := handshake > 0 && (time.Since(lastHandshakeTime) <= wgOnlineActiveWindow || downloadDelta+uploadDelta > 0)
+			if active || w.admission.HasAdmitted(pubKey) || w.admission.IsBlocked(pubKey) {
+				checkIP := clientEndpointIP
+				if checkIP == "" || checkIP == "127.0.0.1" || checkIP == "::1" {
+					checkIP = assignedIP
+				}
+				if !w.admission.Allow(pubKey, peerUUID, checkIP, active) {
+					continue
+				}
+				if active {
+					w.admission.Refresh(checkIP)
+				}
+			}
+		}
+
 		if w.traffic[uid] == nil {
 			w.traffic[uid] = &UserTraffic{}
 		}
@@ -1119,6 +1142,10 @@ func (w *AmneziaWGCore) collectStats() {
 		w.traffic[uid].Upload += uploadDelta
 	}
 	w.trafficMu.Unlock()
+
+	if w.admission != nil {
+		w.admission.Sweep(time.Now())
+	}
 
 	if newlyActive && w.OnPeerActive != nil {
 		go w.OnPeerActive()
@@ -1207,6 +1234,41 @@ func (w *AmneziaWGCore) GetOnlineUsers() []panel.OnlineUser {
 
 func (w *AmneziaWGCore) SetLimiter(l *limiter.Limiter) {
 	w.limiterRef = l
+	if w.admission == nil {
+		w.admission = newWGAdmission(l, w.Tag, w.removeAdmissionPeer, w.restoreAdmissionPeer)
+		return
+	}
+	w.admission.limiter = l
+}
+
+func (w *AmneziaWGCore) removeAdmissionPeer(pubKey string) error {
+	if w.userspace != nil {
+		hexKey, err := uapiKeyToHex(pubKey)
+		if err != nil {
+			return err
+		}
+		return w.userspace.ipcSet(fmt.Sprintf("public_key=%s\nremove=true\n", hexKey))
+	}
+	return execCommandDirect("awg", "set", w.InterfaceName, "peer", pubKey, "remove")
+}
+
+func (w *AmneziaWGCore) restoreAdmissionPeer(pubKey string) error {
+	val, ok := w.keyToPeer.Load(pubKey)
+	if !ok {
+		return fmt.Errorf("unknown peer %s", pubKey)
+	}
+	peer := val.(*WireGuardPeer)
+	if peer.IP == "" {
+		return fmt.Errorf("peer %s has no assigned IP", pubKey)
+	}
+	if w.userspace != nil {
+		hexKey, err := uapiKeyToHex(pubKey)
+		if err != nil {
+			return err
+		}
+		return w.userspace.ipcSet(fmt.Sprintf("public_key=%s\nreplace_allowed_ips=true\nallowed_ip=%s/32\npersistent_keepalive_interval=25\n", hexKey, peer.IP))
+	}
+	return execCommandDirect("awg", "set", w.InterfaceName, "peer", pubKey, "allowed-ips", peer.IP+"/32", "persistent-keepalive", "25")
 }
 
 func (w *AmneziaWGCore) assignIP(id int) string {
