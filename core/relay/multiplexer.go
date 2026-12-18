@@ -28,6 +28,7 @@ var (
 type DemuxTarget struct {
 	TunnelID     int
 	ExitServerIP string
+	ExitServerIPs []string
 	FloatingIPs  []string
 	Transport    string
 	Password     string
@@ -43,8 +44,13 @@ func (t *DemuxTarget) matchesPeerIP(peerIP string) bool {
 	if peerIP == "" {
 		return false
 	}
-	if t.ExitServerIP != "" && t.ExitServerIP == peerIP {
+	if t.ExitServerIP != "" && strings.TrimSpace(t.ExitServerIP) == peerIP {
 		return true
+	}
+	for _, ip := range t.ExitServerIPs {
+		if strings.TrimSpace(ip) == peerIP {
+			return true
+		}
 	}
 	for _, fip := range t.FloatingIPs {
 		if strings.TrimSpace(fip) == peerIP {
@@ -486,9 +492,10 @@ func RegisterSharedCarrier(ctx context.Context, listenIP string, cfg Config, han
 	}
 
 	target := &DemuxTarget{
-		TunnelID:     cfg.TunnelID,
-		ExitServerIP: cfg.ExitServerIP,
-		FloatingIPs:  cfg.FloatingIPs,
+		TunnelID:      cfg.TunnelID,
+		ExitServerIP:  cfg.ExitServerIP,
+		ExitServerIPs: cfg.ExitServerIPs,
+		FloatingIPs:   cfg.FloatingIPs,
 		Transport:    cfg.Transport,
 		Password:     cfg.Password,
 		SNI:          cfg.SNI,

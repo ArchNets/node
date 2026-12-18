@@ -34,6 +34,7 @@ type Config struct {
 	DialSourceIP       string // Optional source IP to bind when dialing (e.g. multi-IP server)
 	EntryServerIP      string // Entry public IP (dialed by Exit)
 	ExitServerIP       string // Optional Exit public IP (whitelist on Entry)
+	ExitServerIPs      []string // Optional Exit pool member IP allowlist (uniform exit-pool tunnels)
 	TargetIP           string // Default: "127.0.0.1" on Exit
 	SNI                string // Camouflage SNI domain
 	OriginIP           string // Resolved camouflage origin IP
@@ -2427,20 +2428,31 @@ func (e *Engine) isAllowedCarrierPeer(remoteAddr net.Addr) bool {
 	if host == "127.0.0.1" || host == "::1" || host == "localhost" {
 		return true
 	}
-	expectedIP := e.cfg.ExitServerIP
+	expectedIPs := make([]string, 0, 2+len(e.cfg.ExitServerIPs)+len(e.cfg.FloatingIPs))
 	if e.isDirect() {
-		expectedIP = e.cfg.EntryServerIP
+		if e.cfg.EntryServerIP != "" {
+			expectedIPs = append(expectedIPs, e.cfg.EntryServerIP)
+		}
+	} else {
+		if e.cfg.ExitServerIP != "" {
+			expectedIPs = append(expectedIPs, e.cfg.ExitServerIP)
+		}
+		expectedIPs = append(expectedIPs, e.cfg.ExitServerIPs...)
 	}
-	if expectedIP == "" && len(e.cfg.FloatingIPs) == 0 {
-		return true
-	}
-	if expectedIP != "" && host == expectedIP {
-		return true
-	}
-	for _, fip := range e.cfg.FloatingIPs {
-		if strings.TrimSpace(fip) == host {
+	expectedIPs = append(expectedIPs, e.cfg.FloatingIPs...)
+	hasExpected := false
+	for _, ip := range expectedIPs {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			continue
+		}
+		hasExpected = true
+		if ip == host {
 			return true
 		}
+	}
+	if !hasExpected {
+		return true
 	}
 	return false
 }

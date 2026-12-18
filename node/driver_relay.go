@@ -383,6 +383,7 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		ListenIP:           "0.0.0.0",
 		EntryServerIP:      entryIP,
 		ExitServerIP:       exitIP,
+		ExitServerIPs:      t.ExitServerIPs,
 		TargetIP:           "127.0.0.1",
 		SNI:                sni,
 		OriginIP:           originIP,
@@ -543,6 +544,7 @@ func carrierSettingsEqual(a, b relay.Config) bool {
 		a.Role == b.Role &&
 		a.EntryServerIP == b.EntryServerIP &&
 		a.ExitServerIP == b.ExitServerIP &&
+		stringSlicesEqual(a.ExitServerIPs, b.ExitServerIPs) &&
 		a.UseHalfDuplex == b.UseHalfDuplex &&
 		a.UseFisher == b.UseFisher &&
 		a.FisherConnections == b.FisherConnections &&

@@ -113,6 +113,7 @@ type TunnelInfo struct {
 	XrayConfig        *XrayTunnelProtocol      `json:"xray_config,omitempty"`
 	XrayReverseConfig *XrayReverseTunnelConfig `json:"xray_reverse_config,omitempty"`
 	ExitServerIP      string                   `json:"exit_server_ip,omitempty"`
+	ExitServerIPs     []string                 `json:"exit_server_ips,omitempty"`
 	ExitXrayPort      int                      `json:"exit_xray_port,omitempty"`
 	ExitXrayUUID      string                   `json:"exit_xray_uuid,omitempty"`
 	Forwarders        []Forwarder              `json:"forwarders"`
@@ -202,8 +203,10 @@ type Forwarder struct {
 
 // ScanCommand is sent by the backend when an SNI/Method benchmark sweep or instant probe is requested
 type ScanCommand struct {
-	ScanMode    string   `json:"scan_mode,omitempty"`   // "hospital", "sni", "methods"
-	CustomSNIs  []string `json:"custom_snis,omitempty"` // Optional custom SNI list
+	ScanMode       string   `json:"scan_mode,omitempty"`   // "hospital", "sni", "methods"
+	TargetServerId int64    `json:"target_server_id,omitempty"`
+	TargetExitIP   string   `json:"target_exit_ip,omitempty"`
+	CustomSNIs     []string `json:"custom_snis,omitempty"` // Optional custom SNI list
 	ProbeNow    bool     `json:"probe_now,omitempty"`   // Trigger immediate bandwidth probe
 	Protocol    string   `json:"protocol"`              // Legacy / transport filter
 	TcpTestPort int      `json:"tcp_test_port"`

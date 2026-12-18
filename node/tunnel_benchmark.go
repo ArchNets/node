@@ -607,9 +607,16 @@ func (c *TunnelController) runTunnelBenchmarkSweep(ctx context.Context, t panel.
 	var coordConn net.Conn
 	var coordReader *bufio.Reader
 
+	targetExitIP := ""
+	if cmd != nil {
+		targetExitIP = strings.TrimSpace(cmd.TargetExitIP)
+	}
+
 	// 1. WaterWall-style In-Tunnel Lockstep Coordinator ("COORD000" over RouteProtoProbe 0xFF):
 	// Multiplexes benchmark orchestration directly through the live tunnel (zero extra coordinator port needed).
-	if c.relayDriver != nil {
+	// When targeting a specific exit-pool member we must use the external coordinator + target IP
+	// instead, because a pooled live stream could land on any exit member.
+	if targetExitIP == "" && c.relayDriver != nil {
 		if liveEng := c.relayDriver.GetEngine(t.Id); liveEng != nil && liveEng.IsAlive() {
 			if s, err := liveEng.ClaimReverseStream(2500 * time.Millisecond); err == nil {
 				initPayload, _ := json.Marshal(inTunnelCoordInit{
@@ -815,7 +822,14 @@ func (c *TunnelController) evaluateCandidate(
 	if exitIP == "" {
 		exitIP = t.RemoteIP
 	}
-	if t.RelayConfig != nil && t.RelayConfig.ExitOverrideIP != "" {
+	targetExitIP := ""
+	if t.ScanCommand != nil {
+		targetExitIP = strings.TrimSpace(t.ScanCommand.TargetExitIP)
+	}
+	if targetExitIP != "" {
+		exitIP = targetExitIP
+	}
+	if t.RelayConfig != nil && t.RelayConfig.ExitOverrideIP != "" && targetExitIP == "" {
 		exitIP = t.RelayConfig.ExitOverrideIP
 	}
 
@@ -848,8 +862,8 @@ func (c *TunnelController) evaluateCandidate(
 	// (critical for raw IP / ICMP transports where raw sockets intercept host packets).
 	var sample *telemetry.BandwidthSample
 	var sandboxEngine *relay.Engine
-	isCurrentOrActive := strings.Contains(cand.MethodLabel, "(Active Config)") ||
-		(t.RelayConfig != nil && cand.Transport == t.RelayConfig.Transport && (cand.Direction == "" || cand.Direction == t.RelayConfig.Direction))
+	isCurrentOrActive := targetExitIP == "" && (strings.Contains(cand.MethodLabel, "(Active Config)") ||
+		(t.RelayConfig != nil && cand.Transport == t.RelayConfig.Transport && (cand.Direction == "" || cand.Direction == t.RelayConfig.Direction)))
 
 	if isCurrentOrActive && c.relayDriver != nil {
 		if liveEng := c.relayDriver.GetEngine(t.Id); liveEng != nil && liveEng.IsAlive() {
