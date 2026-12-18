@@ -438,17 +438,27 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		SpoofShufflePort:    spoofShufflePort,
 		SpoofInterface:      spoofInterface,
 		Forwarders:          forwarderRules,
+		PoolManaged:         t.EntryPoolId > 0 || t.ExitPoolId > 0,
+		Draining:            t.Draining,
 		Logger:              d.logger,
 		OnProbeSample:       d.QueueProbeSample,
 		OnPoolActive:        d.handlePoolActive,
 		OnBenchmarkCoord:    d.handleBenchmarkCoord,
 	}
 
-	workerSigRaw, _ := json.Marshal(t.Workers)
-	workerSig := string(workerSigRaw)
+	workerSig := workerStaticSignature(t.Workers)
 
-	// If existing engine is running and carrier settings + workers are identical, update forwarders in-place without restarting
+	// If existing engine is running and static carrier settings + worker topology are identical,
+	// hot-update pool membership/drain state and forwarders in-place with zero restart.
 	if old, ok := d.engines[t.Id]; ok && old != nil && old.IsAlive() && carrierSettingsEqual(old.Config(), cfg) && d.workerSigs[t.Id] == workerSig {
+		old.UpdatePoolMembers(cfg.EntryServerIP, cfg.EntryServerIPs, cfg.ExitServerIP, cfg.ExitServerIPs, cfg.Draining)
+		for idx, wEng := range d.extraEngines[t.Id] {
+			if wEng == nil || idx >= len(t.Workers) {
+				continue
+			}
+			w := t.Workers[idx]
+			wEng.UpdatePoolMembers(cfg.EntryServerIP, nil, w.ExitServerIP, w.ExitServerIPs, cfg.Draining)
+		}
 		if forwardersEqual(old.Config().Forwarders, forwarderRules) {
 			return nil
 		}
@@ -514,6 +524,8 @@ func (d *RelayDriver) startExtraEntryWorker(t panel.TunnelInfo, primary *relay.E
 	wc := base
 	wc.TunnelID = t.Id*1000 + 900 + idx
 	wc.Role = "entry"
+	wc.PoolManaged = true
+	wc.Draining = base.Draining
 	wc.Forwarders = nil
 	wc.ReverseStreamSink = primary.AcceptReverseStream
 	wc.OnProbeSample = nil
@@ -623,6 +635,20 @@ func (d *RelayDriver) startExtraEntryWorker(t panel.TunnelInfo, primary *relay.E
 	return eng, nil
 }
 
+func workerStaticSignature(workers []panel.TunnelWorker) string {
+	type staticWorker struct {
+		Method      string                   `json:"method"`
+		RelayConfig *panel.RelayTunnelConfig `json:"relay_config"`
+		LocalIP     string                   `json:"local_ip,omitempty"`
+	}
+	items := make([]staticWorker, 0, len(workers))
+	for _, w := range workers {
+		items = append(items, staticWorker{Method: w.Method, RelayConfig: w.RelayConfig, LocalIP: w.LocalIP})
+	}
+	raw, _ := json.Marshal(items)
+	return string(raw)
+}
+
 func forwardersEqual(a, b []routing.ForwarderRule) bool {
 	if len(a) != len(b) {
 		return false
@@ -677,6 +703,17 @@ func boolPtrEqual(a, b *bool) bool {
 }
 
 func carrierSettingsEqual(a, b relay.Config) bool {
+	if a.PoolManaged != b.PoolManaged {
+		return false
+	}
+	if !a.PoolManaged {
+		if a.EntryServerIP != b.EntryServerIP ||
+			a.ExitServerIP != b.ExitServerIP ||
+			!stringSlicesEqual(a.EntryServerIPs, b.EntryServerIPs) ||
+			!stringSlicesEqual(a.ExitServerIPs, b.ExitServerIPs) {
+			return false
+		}
+	}
 	return a.Transport == b.Transport &&
 		hasGamingForwarder(a.Forwarders) == hasGamingForwarder(b.Forwarders) &&
 		a.CarrierPort == b.CarrierPort &&
@@ -685,10 +722,6 @@ func carrierSettingsEqual(a, b relay.Config) bool {
 		a.OriginIP == b.OriginIP &&
 		a.Direction == b.Direction &&
 		a.Role == b.Role &&
-		a.EntryServerIP == b.EntryServerIP &&
-		a.ExitServerIP == b.ExitServerIP &&
-		stringSlicesEqual(a.EntryServerIPs, b.EntryServerIPs) &&
-		stringSlicesEqual(a.ExitServerIPs, b.ExitServerIPs) &&
 		a.UseHalfDuplex == b.UseHalfDuplex &&
 		a.UseFisher == b.UseFisher &&
 		a.FisherConnections == b.FisherConnections &&

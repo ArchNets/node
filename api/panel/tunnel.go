@@ -112,6 +112,8 @@ type TunnelInfo struct {
 	RelayConfig       *RelayTunnelConfig       `json:"relay_config,omitempty"`
 	XrayConfig        *XrayTunnelProtocol      `json:"xray_config,omitempty"`
 	XrayReverseConfig *XrayReverseTunnelConfig `json:"xray_reverse_config,omitempty"`
+	EntryPoolId       int64                    `json:"entry_pool_id,omitempty"`
+	ExitPoolId        int64                    `json:"exit_pool_id,omitempty"`
 	EntryServerIPs    []string                 `json:"entry_server_ips,omitempty"`
 	ExitServerIP      string                   `json:"exit_server_ip,omitempty"`
 	ExitServerIPs     []string                 `json:"exit_server_ips,omitempty"`
@@ -119,6 +121,7 @@ type TunnelInfo struct {
 	ExitXrayUUID      string                   `json:"exit_xray_uuid,omitempty"`
 	Forwarders        []Forwarder              `json:"forwarders"`
 	Workers           []TunnelWorker           `json:"workers,omitempty"`
+	Draining          bool                     `json:"draining,omitempty"`
 	ScanCommand       *ScanCommand             `json:"scan_command,omitempty"`
 	SniSpoofingConfig *SniSpoofingConfig       `json:"sni_spoofing_config,omitempty"`
 	RestartTimestamp  int64                    `json:"restart_ts,omitempty"`

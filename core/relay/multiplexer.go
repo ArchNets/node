@@ -513,6 +513,23 @@ func RegisterSharedCarrier(ctx context.Context, listenIP string, cfg Config, han
 
 // RegisterSharedFallbackUserForwarder attaches a non-carrier TCP user forwarder to an existing
 // shared carrier listener (e.g. when another tunnel already holds port 443 for its carrier).
+// UpdateSharedCarrierPeers hot-updates a registered tunnel's peer allowlist without restarting
+// the shared carrier listener. Safe to call for tunnel IDs registered or not yet registered.
+func UpdateSharedCarrierPeers(tunnelID int, entryIP string, entryIPs []string, exitIP string, exitIPs []string) {
+	sharedMultiMu.Lock()
+	defer sharedMultiMu.Unlock()
+	for _, demuxer := range sharedListeners {
+		demuxer.mu.Lock()
+		if target, ok := demuxer.targets[tunnelID]; ok {
+			target.EntryServerIP = entryIP
+			target.EntryServerIPs = append([]string(nil), entryIPs...)
+			target.ExitServerIP = exitIP
+			target.ExitServerIPs = append([]string(nil), exitIPs...)
+		}
+		demuxer.mu.Unlock()
+	}
+}
+
 func RegisterSharedFallbackUserForwarder(listenPort, tunnelID, targetPort int, userFwdFn func(net.Conn, uint16)) bool {
 	sharedMultiMu.Lock()
 	defer sharedMultiMu.Unlock()

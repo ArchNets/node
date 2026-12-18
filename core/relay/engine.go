@@ -84,6 +84,8 @@ type Config struct {
 	SpoofShufflePort    bool
 	SpoofInterface      string
 	Forwarders          []routing.ForwarderRule
+	PoolManaged         bool
+	Draining            bool
 	Logger              *log.Entry
 	OnProbeSample       func(tunnelID int, sample *telemetry.BandwidthSample)
 	OnPoolActive        func(tunnelID int)
@@ -116,6 +118,7 @@ type Engine struct {
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
 	mu               sync.Mutex
+	poolMu           sync.RWMutex
 	carrierLn        net.Listener
 	quicLn           *quic.Listener
 	quicUDPConn      *net.UDPConn
@@ -380,11 +383,126 @@ func (e *Engine) IsAlive() bool {
 
 // Config returns the engine's configuration.
 func (e *Engine) Config() Config {
+	e.poolMu.RLock()
 	cfg := e.cfg
+	e.poolMu.RUnlock()
 	if p := e.forwarderRules.Load(); p != nil {
 		cfg.Forwarders = *p
 	}
 	return cfg
+}
+
+func cloneStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func (e *Engine) poolSnapshot() (entryIP string, entryIPs []string, exitIP string, exitIPs []string, floating []string, draining bool, poolManaged bool) {
+	e.poolMu.RLock()
+	defer e.poolMu.RUnlock()
+	return e.cfg.EntryServerIP, cloneStringSlice(e.cfg.EntryServerIPs), e.cfg.ExitServerIP,
+		cloneStringSlice(e.cfg.ExitServerIPs), cloneStringSlice(e.cfg.FloatingIPs), e.cfg.Draining, e.cfg.PoolManaged
+}
+
+func (e *Engine) isDraining() bool {
+	e.poolMu.RLock()
+	defer e.poolMu.RUnlock()
+	return e.cfg.Draining
+}
+
+// UpdatePoolMembers hot-updates the active pool peer set and drain state without restarting the
+// engine or dropping active streams. Removed peers are unregistered from shared-carrier matching
+// immediately and idle pooled streams from removed peers are closed.
+func (e *Engine) UpdatePoolMembers(entryIP string, entryIPs []string, exitIP string, exitIPs []string, draining bool) {
+	e.poolMu.Lock()
+	prevPoolManaged := e.cfg.PoolManaged
+	e.cfg.EntryServerIP = entryIP
+	e.cfg.EntryServerIPs = cloneStringSlice(entryIPs)
+	e.cfg.ExitServerIP = exitIP
+	e.cfg.ExitServerIPs = cloneStringSlice(exitIPs)
+	e.cfg.Draining = draining
+	e.poolMu.Unlock()
+
+	UpdateSharedCarrierPeers(e.cfg.TunnelID, entryIP, entryIPs, exitIP, exitIPs)
+	if prevPoolManaged {
+		e.drainIdleStreamsNotAllowed()
+	}
+	if !draining {
+		e.triggerReplenish()
+	}
+}
+
+func remoteHostFromAddr(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		host = addr.String()
+	}
+	if parsed := net.ParseIP(host); parsed != nil {
+		if v4 := parsed.To4(); v4 != nil {
+			host = v4.String()
+		}
+	}
+	return host
+}
+
+func (e *Engine) isHostAllowed(host string) bool {
+	if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+		return true
+	}
+	entryIP, entryIPs, exitIP, exitIPs, floating, _, poolManaged := e.poolSnapshot()
+	expectedIPs := make([]string, 0, 2+len(entryIPs)+len(exitIPs)+len(floating))
+	if e.isDirect() {
+		expectedIPs = append(expectedIPs, entryIP)
+		expectedIPs = append(expectedIPs, entryIPs...)
+	} else {
+		expectedIPs = append(expectedIPs, exitIP)
+		expectedIPs = append(expectedIPs, exitIPs...)
+	}
+	expectedIPs = append(expectedIPs, floating...)
+	hasExpected := false
+	for _, ip := range expectedIPs {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			continue
+		}
+		hasExpected = true
+		if ip == host {
+			return true
+		}
+	}
+	if !hasExpected {
+		return !poolManaged
+	}
+	return false
+}
+
+func (e *Engine) drainIdleStreamsNotAllowed() {
+	var removed []net.Conn
+	e.idlePoolMu.Lock()
+	kept := e.idlePool[:0]
+	for _, item := range e.idlePool {
+		if item.conn != nil && !e.isHostAllowed(remoteHostFromAddr(item.conn.RemoteAddr())) {
+			removed = append(removed, item.conn)
+			continue
+		}
+		kept = append(kept, item)
+	}
+	for i := len(kept); i < len(e.idlePool); i++ {
+		e.idlePool[i] = pooledStream{}
+	}
+	e.idlePool = kept
+	e.Stats.PoolIdleConnections.Store(int64(len(e.idlePool)))
+	e.idlePoolMu.Unlock()
+	for _, c := range removed {
+		_ = c.Close()
+	}
 }
 
 func (e *Engine) isDirect() bool {
@@ -545,7 +663,7 @@ func (e *Engine) startEntry() error {
 	}
 
 	if e.isDirect() {
-		if e.cfg.ExitServerIP == "" && len(e.cfg.ExitServerIPs) == 0 {
+		if e.cfg.ExitServerIP == "" && len(e.cfg.ExitServerIPs) == 0 && !e.cfg.PoolManaged {
 			return fmt.Errorf("direct relay engine on entry requires ExitServerIP or ExitServerIPs")
 		}
 		e.wg.Add(1)
@@ -1993,7 +2111,7 @@ func (e *Engine) startExit() error {
 		return e.startCarrierListener(listenIP)
 	}
 
-	if e.cfg.EntryServerIP == "" && len(e.cfg.EntryServerIPs) == 0 && len(e.cfg.FloatingIPs) == 0 {
+	if e.cfg.EntryServerIP == "" && len(e.cfg.EntryServerIPs) == 0 && len(e.cfg.FloatingIPs) == 0 && !e.cfg.PoolManaged {
 		return fmt.Errorf("exit relay engine requires EntryServerIP or EntryServerIPs")
 	}
 
@@ -2088,6 +2206,12 @@ func (e *Engine) exitPoolLoop() {
 			return
 		case <-e.replenishCh:
 		case <-ticker.C:
+		}
+
+		// Pool member draining / empty active target set: stop opening new carrier connections.
+		// Existing active streams continue to finish naturally.
+		if e.isDraining() || len(e.targetDialIPs()) == 0 {
+			continue
 		}
 
 		// Active stream liveness sweep & staggered anti-throttling rotation:
@@ -2403,11 +2527,12 @@ func (e *Engine) targetDialIPs() []string {
 		return []string{e.cfg.EdgeIP}
 	}
 	if e.isDirect() {
+		_, _, exitIP, exitIPs, _, _, _ := e.poolSnapshot()
 		var ips []string
-		if e.cfg.ExitServerIP != "" {
-			ips = append(ips, e.cfg.ExitServerIP)
+		if exitIP != "" {
+			ips = append(ips, exitIP)
 		}
-		for _, ip := range e.cfg.ExitServerIPs {
+		for _, ip := range exitIPs {
 			ip = strings.TrimSpace(ip)
 			if ip != "" && !containsString(ips, ip) {
 				ips = append(ips, ip)
@@ -2428,17 +2553,18 @@ func containsString(list []string, value string) bool {
 }
 
 func (e *Engine) targetEntryIPs() []string {
+	entryIP, entryIPs, _, _, floating, _, _ := e.poolSnapshot()
 	var ips []string
-	if e.cfg.EntryServerIP != "" {
-		ips = append(ips, e.cfg.EntryServerIP)
+	if entryIP != "" {
+		ips = append(ips, entryIP)
 	}
-	for _, ip := range e.cfg.EntryServerIPs {
+	for _, ip := range entryIPs {
 		ip = strings.TrimSpace(ip)
 		if ip != "" && !containsString(ips, ip) {
 			ips = append(ips, ip)
 		}
 	}
-	for _, fip := range e.cfg.FloatingIPs {
+	for _, fip := range floating {
 		trimmed := strings.TrimSpace(fip)
 		if trimmed != "" && !containsString(ips, trimmed) {
 			ips = append(ips, trimmed)
@@ -2454,46 +2580,7 @@ func (e *Engine) isAllowedCarrierPeer(remoteAddr net.Addr) bool {
 	if remoteAddr == nil {
 		return false
 	}
-	host, _, err := net.SplitHostPort(remoteAddr.String())
-	if err != nil {
-		host = remoteAddr.String()
-	}
-	if parsedIP := net.ParseIP(host); parsedIP != nil {
-		if v4 := parsedIP.To4(); v4 != nil {
-			host = v4.String()
-		}
-	}
-	if host == "127.0.0.1" || host == "::1" || host == "localhost" {
-		return true
-	}
-	expectedIPs := make([]string, 0, 2+len(e.cfg.ExitServerIPs)+len(e.cfg.FloatingIPs))
-	if e.isDirect() {
-		if e.cfg.EntryServerIP != "" {
-			expectedIPs = append(expectedIPs, e.cfg.EntryServerIP)
-		}
-		expectedIPs = append(expectedIPs, e.cfg.EntryServerIPs...)
-	} else {
-		if e.cfg.ExitServerIP != "" {
-			expectedIPs = append(expectedIPs, e.cfg.ExitServerIP)
-		}
-		expectedIPs = append(expectedIPs, e.cfg.ExitServerIPs...)
-	}
-	expectedIPs = append(expectedIPs, e.cfg.FloatingIPs...)
-	hasExpected := false
-	for _, ip := range expectedIPs {
-		ip = strings.TrimSpace(ip)
-		if ip == "" {
-			continue
-		}
-		hasExpected = true
-		if ip == host {
-			return true
-		}
-	}
-	if !hasExpected {
-		return true
-	}
-	return false
+	return e.isHostAllowed(remoteHostFromAddr(remoteAddr))
 }
 
 func (e *Engine) serveExitStream(stream net.Conn) {

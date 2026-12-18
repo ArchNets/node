@@ -43,6 +43,33 @@ func TestEngineMultiTargetPoolDialing(t *testing.T) {
 	}
 }
 
+func TestEngineUpdatePoolMembersAndDrain(t *testing.T) {
+	eng := NewEngine(Config{
+		TunnelID: 31, Role: "entry", Direction: "reverse", Transport: "reverse-reality", CarrierPort: 443,
+		ExitServerIP: "203.0.113.1", ExitServerIPs: []string{"203.0.113.1"}, PoolManaged: true,
+	})
+	if !eng.isAllowedCarrierPeer(&net.TCPAddr{IP: net.ParseIP("203.0.113.1"), Port: 41000}) {
+		t.Fatal("initial exit IP should be allowed")
+	}
+	if eng.isAllowedCarrierPeer(&net.TCPAddr{IP: net.ParseIP("203.0.113.2"), Port: 41000}) {
+		t.Fatal("unknown exit IP should be rejected")
+	}
+	eng.UpdatePoolMembers("", nil, "203.0.113.2", []string{"203.0.113.2"}, true)
+	if eng.isAllowedCarrierPeer(&net.TCPAddr{IP: net.ParseIP("203.0.113.1"), Port: 41000}) {
+		t.Fatal("removed exit IP must be rejected after live pool update")
+	}
+	if !eng.isAllowedCarrierPeer(&net.TCPAddr{IP: net.ParseIP("203.0.113.2"), Port: 41000}) {
+		t.Fatal("new active exit IP should be allowed")
+	}
+	if !eng.isDraining() {
+		t.Fatal("draining state must be applied on live pool update")
+	}
+	eng.UpdatePoolMembers("", nil, "", nil, false)
+	if eng.isAllowedCarrierPeer(&net.TCPAddr{IP: net.ParseIP("203.0.113.9"), Port: 41000}) {
+		t.Fatal("managed pool with empty active set must reject external peers")
+	}
+}
+
 func TestEngineIsAllowedCarrierPeerEntryPoolDirectListener(t *testing.T) {
 	eng := NewEngine(Config{
 		TunnelID: 23, Role: "exit", Direction: "direct", Transport: "stealth", CarrierPort: 443,
