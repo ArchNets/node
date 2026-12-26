@@ -70,6 +70,7 @@ func (c *MTProtoController) Start() error {
 		FakeTLSDomain: proto.MTProtoFakeTLSDomain,
 		AdTag:         proto.MTProtoAdTag,
 		PublicIP:      proto.MTProtoPublicIP,
+		RegisterKey:   proto.MTProtoRegisterKey,
 		WorkDir:       filepath.Join("/etc/archnet/mtproto", c.tag),
 	}
 	c.mtprotoCore = vCore.NewMTProtoCore(cfg)

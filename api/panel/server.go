@@ -113,7 +113,7 @@ type Outbound struct {
 	// node keeps its previous behaviour.
 	DomainStrategy string `json:"domain_strategy,omitempty"`
 
-	DialerProxy string `json:"dialer_proxy,omitempty"`
+	DialerProxy   string `json:"dialer_proxy,omitempty"`
 	EchConfigList string `json:"ech_config_list,omitempty"`
 }
 
@@ -167,25 +167,25 @@ type StatsPolicy struct {
 }
 
 type Sockopt struct {
-	Mark                 int    `json:"mark"`
-	TCPFastOpen          bool   `json:"tcp_fast_open"`
-	TCPKeepAliveInterval int    `json:"tcp_keep_alive_interval"`
-	TCPKeepAliveIdle     int    `json:"tcp_keep_alive_idle"`
-	TCPMaxSeg            int    `json:"tcp_max_seg"`
-	TCPUserTimeout       int    `json:"tcp_user_timeout"`
-	TCPWindowClamp       int    `json:"tcp_window_clamp"`
-	Mptcp                bool   `json:"mptcp"`
-	Penetrate            bool   `json:"penetrate"`
-	V6Only               bool   `json:"v6_only"`
-	DomainStrategy       string `json:"domain_strategy"`
-	TCPCongestion        string `json:"tcp_congestion"`
-	TProxy               string `json:"tproxy"`
-	DialerProxy          string `json:"dialer_proxy"`
-	InterfaceName        string `json:"interface_name"`
+	Mark                 int      `json:"mark"`
+	TCPFastOpen          bool     `json:"tcp_fast_open"`
+	TCPKeepAliveInterval int      `json:"tcp_keep_alive_interval"`
+	TCPKeepAliveIdle     int      `json:"tcp_keep_alive_idle"`
+	TCPMaxSeg            int      `json:"tcp_max_seg"`
+	TCPUserTimeout       int      `json:"tcp_user_timeout"`
+	TCPWindowClamp       int      `json:"tcp_window_clamp"`
+	Mptcp                bool     `json:"mptcp"`
+	Penetrate            bool     `json:"penetrate"`
+	V6Only               bool     `json:"v6_only"`
+	DomainStrategy       string   `json:"domain_strategy"`
+	TCPCongestion        string   `json:"tcp_congestion"`
+	TProxy               string   `json:"tproxy"`
+	DialerProxy          string   `json:"dialer_proxy"`
+	InterfaceName        string   `json:"interface_name"`
 	TrustedXForwardedFor []string `json:"trustedXForwardedFor"`
-	AddressPortStrategy  string `json:"address_port_strategy"`
-	HappyEyeballs        bool   `json:"happy_eyeballs"`
-	CustomSockopt        string `json:"custom_sockopt"`
+	AddressPortStrategy  string   `json:"address_port_strategy"`
+	HappyEyeballs        bool     `json:"happy_eyeballs"`
+	CustomSockopt        string   `json:"custom_sockopt"`
 }
 
 type RealityLimitFallback struct {
@@ -198,10 +198,10 @@ type Protocol struct {
 	// Entry-pool capacity control, pushed by the panel (doc/entry-pools-plan.md §8).
 	// All four are zero-valued when the server is not part of an entry pool, which keeps the
 	// previous behaviour exactly: no cap, no shaping.
-	MaxClients       int    `json:"max_clients,omitempty"`
-	FairShareEnabled bool   `json:"fair_share_enabled,omitempty"`
-	BandwidthMbps    int    `json:"bandwidth_mbps,omitempty"`
-	FairShareMinMbps int    `json:"fair_share_min_mbps,omitempty"`
+	MaxClients       int  `json:"max_clients,omitempty"`
+	FairShareEnabled bool `json:"fair_share_enabled,omitempty"`
+	BandwidthMbps    int  `json:"bandwidth_mbps,omitempty"`
+	FairShareMinMbps int  `json:"fair_share_min_mbps,omitempty"`
 	// CapacityGroup ties all inbounds of one server together so the cap and the fair share apply
 	// to the box, not to each inbound separately. Empty = every inbound is its own group.
 	CapacityGroup string `json:"capacity_group,omitempty"`
@@ -234,62 +234,62 @@ type Protocol struct {
 	RealityLimitFallbackUpload   RealityLimitFallback `json:"reality_limit_fallback_upload"`
 	RealityLimitFallbackDownload RealityLimitFallback `json:"reality_limit_fallback_download"`
 	Transport                    string               `json:"transport"`
-	Host                    string `json:"host"`
-	Path                    string `json:"path"`
-	ServiceName             string `json:"service_name"`
-	Cipher                  string `json:"cipher"`
-	ServerKey               string `json:"server_key"`
-	Flow                    string `json:"flow"`
-	HopPorts                string `json:"hop_ports"`
-	HopInterval             int    `json:"hop_interval"`
-	ObfsPassword            string `json:"obfs_password"`
-	DisableSNI              bool   `json:"disable_sni"`
-	ReduceRTT               bool   `json:"reduce_rtt"`
-	UDPRelayMode            string `json:"udp_relay_mode"`
-	CongestionController    string `json:"congestion_controller"`
-	Multiplex               string `json:"multiplex"`
-	PaddingScheme           string `json:"padding_scheme"`
-	UpMbps                  int    `json:"up_mbps"`
-	DownMbps                int    `json:"down_mbps"`
-	Obfs                    string `json:"obfs"`
-	ObfsHost                string `json:"obfs_host"`
-	ObfsPath                string `json:"obfs_path"`
-	XHTTPMode               string `json:"xhttp_mode"`
-	XHTTPExtra              string `json:"xhttp_extra"`
-	Encryption              string `json:"encryption"`
-	EncryptionMode          string `json:"encryption_mode"`
-	EncryptionRTT           string `json:"encryption_rtt"`
-	EncryptionTicket        string `json:"encryption_ticket"`
-	EncryptionServerPadding string `json:"encryption_server_padding"`
-	EncryptionPrivateKey    string `json:"encryption_private_key"`
-	EncryptionClientPadding string `json:"encryption_client_padding"`
-	EncryptionPassword      string `json:"encryption_password"`
-	CertMode                string `json:"cert_mode"`
-	CertDNSProvider         string `json:"cert_dns_provider"`
-	CertDNSProviderId       int64  `json:"cert_dns_provider_id,omitempty"`
-	CertDNSEnv              string `json:"cert_dns_env"`
-	CertFile                string `json:"cert_file"`
-	KeyFile                 string `json:"key_file"`
-	EchServerKeys           string `json:"ech_server_keys,omitempty"`
-	EchConfigList           string `json:"ech_config_list,omitempty"`
-	AcceptProxyProtocol     bool   `json:"accept_proxy_protocol"`
+	Host                         string               `json:"host"`
+	Path                         string               `json:"path"`
+	ServiceName                  string               `json:"service_name"`
+	Cipher                       string               `json:"cipher"`
+	ServerKey                    string               `json:"server_key"`
+	Flow                         string               `json:"flow"`
+	HopPorts                     string               `json:"hop_ports"`
+	HopInterval                  int                  `json:"hop_interval"`
+	ObfsPassword                 string               `json:"obfs_password"`
+	DisableSNI                   bool                 `json:"disable_sni"`
+	ReduceRTT                    bool                 `json:"reduce_rtt"`
+	UDPRelayMode                 string               `json:"udp_relay_mode"`
+	CongestionController         string               `json:"congestion_controller"`
+	Multiplex                    string               `json:"multiplex"`
+	PaddingScheme                string               `json:"padding_scheme"`
+	UpMbps                       int                  `json:"up_mbps"`
+	DownMbps                     int                  `json:"down_mbps"`
+	Obfs                         string               `json:"obfs"`
+	ObfsHost                     string               `json:"obfs_host"`
+	ObfsPath                     string               `json:"obfs_path"`
+	XHTTPMode                    string               `json:"xhttp_mode"`
+	XHTTPExtra                   string               `json:"xhttp_extra"`
+	Encryption                   string               `json:"encryption"`
+	EncryptionMode               string               `json:"encryption_mode"`
+	EncryptionRTT                string               `json:"encryption_rtt"`
+	EncryptionTicket             string               `json:"encryption_ticket"`
+	EncryptionServerPadding      string               `json:"encryption_server_padding"`
+	EncryptionPrivateKey         string               `json:"encryption_private_key"`
+	EncryptionClientPadding      string               `json:"encryption_client_padding"`
+	EncryptionPassword           string               `json:"encryption_password"`
+	CertMode                     string               `json:"cert_mode"`
+	CertDNSProvider              string               `json:"cert_dns_provider"`
+	CertDNSProviderId            int64                `json:"cert_dns_provider_id,omitempty"`
+	CertDNSEnv                   string               `json:"cert_dns_env"`
+	CertFile                     string               `json:"cert_file"`
+	KeyFile                      string               `json:"key_file"`
+	EchServerKeys                string               `json:"ech_server_keys,omitempty"`
+	EchConfigList                string               `json:"ech_config_list,omitempty"`
+	AcceptProxyProtocol          bool                 `json:"accept_proxy_protocol"`
 
 	// Shared static credentials (used by SOCKS/HTTP if configured)
 	User     string `json:"user,omitempty"`
 	Password string `json:"password,omitempty"`
 
 	// TCP HTTP Header obfuscation (for VMess/VLESS with tcp transport)
-	TCPHeaderType   string            `json:"tcp_header_type"` // "none" or "http"
-	TCPHeaderHost   []string          `json:"tcp_header_host"` // Host header values (e.g., ["www.digikala.com", "example.com"])
-	TCPHeaderPath   string            `json:"tcp_header_path"` // Request path (e.g., "/incredible-offers")
-	TCPHeaderMethod string            `json:"tcp_header_method"`
+	TCPHeaderType    string            `json:"tcp_header_type"` // "none" or "http"
+	TCPHeaderHost    []string          `json:"tcp_header_host"` // Host header values (e.g., ["www.digikala.com", "example.com"])
+	TCPHeaderPath    string            `json:"tcp_header_path"` // Request path (e.g., "/incredible-offers")
+	TCPHeaderMethod  string            `json:"tcp_header_method"`
 	TCPHeaderHeaders map[string]string `json:"tcp_header_headers"`
-	Sockopt         Sockopt           `json:"sockopt"`
+	Sockopt          Sockopt           `json:"sockopt"`
 
 	// SSH-specific fields
 	SSHHostKeyPath string `json:"ssh_host_key_path"` // Path to SSH host key file
 	SSHBanner      string `json:"ssh_banner"`        // Custom SSH banner message
-	SSHUdpgwAddr   string `json:"ssh_udpgw_addr"`     // Local addr to intercept as native udpgw (default "127.0.0.1:7300")
+	SSHUdpgwAddr   string `json:"ssh_udpgw_addr"`    // Local addr to intercept as native udpgw (default "127.0.0.1:7300")
 
 	// ShadowTLS-specific fields
 	ShadowTLSVersion     int    `json:"shadowtls_version"`                // 1, 2 or 3
@@ -354,19 +354,20 @@ type Protocol struct {
 
 	// OpenVPN-specific fields
 	OpenVPNSubnet     string `json:"openvpn_subnet"`
-	OpenVPNProto      string `json:"openvpn_proto"`       // Transport: "both", "udp", or "tcp" (default: both)
-	OpenVPNTCPPort    int    `json:"openvpn_tcp_port"`    // Secondary TCP port for dual mode (defaults to Port if 0)
-	OpenVPNTlsCrypt   string `json:"openvpn_tls_crypt"`   // tls-crypt static key content (from admin panel)
-	OpenVPNTunMTU     int    `json:"openvpn_tun_mtu"`     // Tunnel MTU (default: 1320)
-	OpenVPNTCPMSS     int    `json:"openvpn_tcpmss"`      // TCP MSS clamp (default: 1240)
-	OpenVPNSndbuf     int    `json:"openvpn_sndbuf"`      // Socket send buffer in bytes (0 = OS autotune)
-	OpenVPNRcvbuf     int    `json:"openvpn_rcvbuf"`      // Socket receive buffer in bytes (0 = OS autotune)
-	OpenVPNTxQueueLen int    `json:"openvpn_txqueuelen"`  // TX queue length (default: 1000)
+	OpenVPNProto      string `json:"openvpn_proto"`      // Transport: "both", "udp", or "tcp" (default: both)
+	OpenVPNTCPPort    int    `json:"openvpn_tcp_port"`   // Secondary TCP port for dual mode (defaults to Port if 0)
+	OpenVPNTlsCrypt   string `json:"openvpn_tls_crypt"`  // tls-crypt static key content (from admin panel)
+	OpenVPNTunMTU     int    `json:"openvpn_tun_mtu"`    // Tunnel MTU (default: 1320)
+	OpenVPNTCPMSS     int    `json:"openvpn_tcpmss"`     // TCP MSS clamp (default: 1240)
+	OpenVPNSndbuf     int    `json:"openvpn_sndbuf"`     // Socket send buffer in bytes (0 = OS autotune)
+	OpenVPNRcvbuf     int    `json:"openvpn_rcvbuf"`     // Socket receive buffer in bytes (0 = OS autotune)
+	OpenVPNTxQueueLen int    `json:"openvpn_txqueuelen"` // TX queue length (default: 1000)
 
 	// MTProto (Telegram proxy) fields
 	MTProtoFakeTLSDomain string `json:"mtproto_fake_tls_domain"` // FakeTLS fronting hostname (SNI)
-	MTProtoAdTag         string `json:"mtproto_ad_tag"`         // @MTProxybot sponsored-channel ad tag (32 hex chars)
-	MTProtoPublicIP      string `json:"mtproto_public_ip"`      // Public IP advertised to Telegram middle proxies (optional)
+	MTProtoAdTag         string `json:"mtproto_ad_tag"`          // @MTProxybot sponsored-channel ad tag (32 hex chars)
+	MTProtoPublicIP      string `json:"mtproto_public_ip"`       // Public IP advertised to Telegram middle proxies (optional)
+	MTProtoRegisterKey   string `json:"mtproto_register_key"`    // Stable 32-hex key registered with @MTProxybot
 }
 
 func GetServerConfig(c *ClientV2) (*ServerConfigResponse, error) {

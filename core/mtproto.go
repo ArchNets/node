@@ -41,6 +41,7 @@ type MTProtoConfig struct {
 	FakeTLSDomain string // FakeTLS fronting hostname (SNI)
 	AdTag         string // @MTProxybot sponsored-channel ad tag (32 hex)
 	PublicIP      string // Public IP advertised to Telegram middle proxies (optional)
+	RegisterKey   string // Stable 32-hex key registered with @MTProxybot
 	WorkDir       string
 	APIHost       string
 	APIPort       int
@@ -409,12 +410,17 @@ func (c *MTProtoCore) writeConfig() error {
 	sb.WriteString("require-sni-match = true\n")
 
 	sb.WriteString("\n[secrets]\n")
-	if len(users) == 0 {
+	hasSecret := false
+	if regSecret := mtprotoBuildSecret(c.RegisterKey, c.FakeTLSDomain); regSecret != "" {
+		sb.WriteString(fmt.Sprintf("%q = %q\n", "__register__", regSecret))
+		hasSecret = true
+	}
+	for _, u := range users {
+		sb.WriteString(fmt.Sprintf("%q = %q\n", u.Name, u.Secret))
+		hasSecret = true
+	}
+	if !hasSecret {
 		sb.WriteString(fmt.Sprintf("%q = %q\n", mtprotoPlaceholderNm, c.placeholderSecret))
-	} else {
-		for _, u := range users {
-			sb.WriteString(fmt.Sprintf("%q = %q\n", u.Name, u.Secret))
-		}
 	}
 
 	return writeFileAtomic(c.configPath, []byte(sb.String()), 0600)
