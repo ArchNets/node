@@ -74,6 +74,7 @@ func NewClientV1(c *conf.NodeApiConfig) (*ClientV1, error) {
 		"l2tp",
 		"ipsec",
 		"openvpn",
+		"mtproto",
 		"socks",
 		"http":
 	default:

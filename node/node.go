@@ -24,6 +24,7 @@ type Node struct {
 	amneziawgControllers []*AmneziaWGController
 	ipsecControllers     []*IPsecController
 	openvpnControllers   []*OpenVPNController
+	mtprotoControllers   []*MTProtoController
 	tunnelController     *TunnelController
 }
 
@@ -36,6 +37,7 @@ func New(core *vCore.XrayCore, config *conf.Conf, serverconfig *panel.ServerConf
 		amneziawgControllers: make([]*AmneziaWGController, 0),
 		ipsecControllers:     make([]*IPsecController, 0),
 		openvpnControllers:   make([]*OpenVPNController, 0),
+		mtprotoControllers:   make([]*MTProtoController, 0),
 	}
 	pushinterval := serverconfig.Data.PushInterval
 	if pushinterval <= 0 {
@@ -154,6 +156,12 @@ func New(core *vCore.XrayCore, config *conf.Conf, serverconfig *panel.ServerConf
 				"type": "openvpn",
 				"port": nodeconfig.Port,
 			}).Info("OpenVPN protocol detected, using OpenVPN controller")
+		} else if nodeconfig.Type == "mtproto" {
+			node.mtprotoControllers = append(node.mtprotoControllers, NewMTProtoController(p, n, protocolIndex, isPrimaryReporter))
+			log.WithFields(log.Fields{
+				"type": "mtproto",
+				"port": nodeconfig.Port,
+			}).Info("MTProto protocol detected, using MTProto controller")
 		} else {
 			node.xrayControllers = append(node.xrayControllers, NewControllerWithIndex(core, p, n, protocolIndex, isPrimaryReporter))
 		}
@@ -265,6 +273,17 @@ func (n *Node) Start() error {
 		return nil
 	})
 
+	// Start MTProto controllers (log-and-continue on failure)
+	startParallel(n.mtprotoControllers, func(c *MTProtoController) error {
+		if err := c.Start(); err != nil {
+			log.WithFields(log.Fields{
+				"tag": c.tag,
+				"err": err,
+			}).Error("Failed to start MTProto node (mtg-multi may not be installed)")
+		}
+		return nil
+	})
+
 	// Start Tunnel controller -- kept sequential and last, since it may
 	// depend on the other controllers already being up (allocated ports,
 	// exit node config, etc.)
@@ -337,6 +356,10 @@ func (n *Node) Close() {
 	// Close OpenVPN controllers
 	closeParallel(n.openvpnControllers, "OpenVPN", func(c *OpenVPNController) error { return c.Close() })
 	n.openvpnControllers = nil
+
+	// Close MTProto controllers
+	closeParallel(n.mtprotoControllers, "MTProto", func(c *MTProtoController) error { return c.Close() })
+	n.mtprotoControllers = nil
 
 	// Close Tunnel controller
 	if n.tunnelController != nil {

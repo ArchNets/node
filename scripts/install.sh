@@ -29,6 +29,8 @@ readonly AWG_PPA_KEY_ID="75C9DD72C799870E310542E24166F2C257290828"
 readonly AWG_PPA_KEYRING="/etc/apt/trusted.gpg.d/amnezia-ppa.gpg"
 readonly AWG_PPA_LIST="/etc/apt/sources.list.d/amnezia-ppa.list"
 readonly AWG_SWAP_FILE="/tmp/archnet-awg.swap"
+readonly MTG_MULTI_REPO="MHSanaei/mtg-multi"
+readonly MTG_MULTI_DEFAULT_VERSION="v1.17.0"
 
 CUR_DIR="$(pwd)"
 
@@ -816,6 +818,125 @@ EOF
     rc-update add "$SERVICE_NAME" default
 }
 
+install_mtg_multi() {
+    if ! command -v curl >/dev/null 2>&1; then
+        warn "curl not found; skipping mtg-multi installation (Telegram MTProto unavailable)"
+        return 0
+    fi
+    if ! command -v tar >/dev/null 2>&1; then
+        warn "tar not found; skipping mtg-multi installation (Telegram MTProto unavailable)"
+        return 0
+    fi
+
+    local arch_name
+    case "$(uname -m)" in
+        x86_64|x64|amd64)  arch_name="amd64" ;;
+        aarch64|arm64)     arch_name="arm64" ;;
+        armv7l|armv7)      arch_name="armv7" ;;
+        armv6l|armv6)      arch_name="armv6" ;;
+        armv5l|armv5)      arch_name="armv5" ;;
+        i386|i686)         arch_name="386" ;;
+        s390x)             arch_name="s390x" ;;
+        *)
+            warn "mtg-multi: unsupported architecture $(uname -m); skipping"
+            return 0
+            ;;
+    esac
+
+    local version="${MTG_MULTI_VERSION:-$MTG_MULTI_DEFAULT_VERSION}"
+    if [[ "$version" == "latest" ]]; then
+        version=$(curl -fsSL --connect-timeout 8 "https://api.github.com/repos/${MTG_MULTI_REPO}/releases/latest" 2>/dev/null |
+            sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+        if [[ -z "$version" ]]; then
+            version=$(curl -fsSL --connect-timeout 8 "https://ghfast.top/https://api.github.com/repos/${MTG_MULTI_REPO}/releases/latest" 2>/dev/null |
+                sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+        fi
+        [[ -n "$version" ]] || version="$MTG_MULTI_DEFAULT_VERSION"
+    fi
+    version="v${version#v}"
+
+    if command -v mtg-multi >/dev/null 2>&1; then
+        local current
+        current=$(mtg-multi --version 2>/dev/null | awk '{print $1}' | head -n1)
+        if [[ "$current" == "${version#v}" ]]; then
+            ok "mtg-multi ${version} already installed"
+            return 0
+        fi
+    fi
+
+    local asset="mtg-multi-${version#v}-linux-${arch_name}.tar.gz"
+    local url="https://github.com/${MTG_MULTI_REPO}/releases/download/${version}/${asset}"
+    local sums_url="https://github.com/${MTG_MULTI_REPO}/releases/download/${version}/mtg-multi-${version#v}-checksums.txt"
+    local tmp_tar="/tmp/${asset}"
+    local tmp_dir="/tmp/mtg-multi-extract"
+    local tmp_sums="/tmp/mtg-multi-checksums.txt"
+    rm -rf "$tmp_tar" "$tmp_dir" "$tmp_sums"
+
+    info "Downloading mtg-multi ${version} (linux-${arch_name})..."
+    local downloaded=false
+    if curl -fSL --retry 1 --connect-timeout 8 --max-time 60 -o "$tmp_tar" "$url" 2>/dev/null; then
+        downloaded=true
+    elif curl -fSL --retry 1 --connect-timeout 8 --max-time 60 \
+        --resolve release-assets.githubusercontent.com:443:185.199.109.133 \
+        --resolve objects.githubusercontent.com:443:185.199.109.133 \
+        --resolve raw.githubusercontent.com:443:185.199.109.133 \
+        -o "$tmp_tar" "$url" 2>/dev/null; then
+        downloaded=true
+    else
+        local m
+        for m in "https://ghfast.top/" "https://ghproxy.net/" "https://mirror.ghproxy.com/"; do
+            if curl -fSL --retry 1 --connect-timeout 12 --max-time 60 -o "$tmp_tar" "${m}${url}" 2>/dev/null; then
+                downloaded=true
+                break
+            fi
+        done
+    fi
+    if [[ "$downloaded" != true || ! -s "$tmp_tar" ]]; then
+        rm -rf "$tmp_tar" "$tmp_dir" "$tmp_sums"
+        warn "Failed to download mtg-multi ${version}; Telegram MTProto stays disabled until installed"
+        return 0
+    fi
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        if curl -fsSL --connect-timeout 8 --max-time 20 -o "$tmp_sums" "$sums_url" 2>/dev/null || \
+           curl -fsSL --connect-timeout 10 --max-time 25 -o "$tmp_sums" "https://ghfast.top/${sums_url}" 2>/dev/null; then
+            local expected actual
+            expected=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$tmp_sums")
+            if [[ -n "$expected" ]]; then
+                actual=$(sha256sum "$tmp_tar" | awk '{print $1}')
+                if [[ "$expected" != "$actual" ]]; then
+                    rm -rf "$tmp_tar" "$tmp_dir" "$tmp_sums"
+                    warn "mtg-multi checksum mismatch; skipping install"
+                    return 0
+                fi
+            fi
+        fi
+    fi
+    rm -f "$tmp_sums"
+
+    mkdir -p "$tmp_dir"
+    if ! tar -xzf "$tmp_tar" -C "$tmp_dir" 2>/dev/null; then
+        rm -rf "$tmp_tar" "$tmp_dir"
+        warn "Failed to extract mtg-multi archive"
+        return 0
+    fi
+    local bin
+    bin=$(find "$tmp_dir" -type f -name "mtg-multi" | head -n1)
+    if [[ -z "$bin" ]]; then
+        rm -rf "$tmp_tar" "$tmp_dir"
+        warn "mtg-multi binary not found in release archive"
+        return 0
+    fi
+    install -m 755 "$bin" /usr/local/bin/mtg-multi
+    rm -rf "$tmp_tar" "$tmp_dir"
+
+    if /usr/local/bin/mtg-multi --version >/dev/null 2>&1; then
+        ok "mtg-multi ${version} installed"
+    else
+        warn "mtg-multi installed but failed to run (protocol may be unavailable)"
+    fi
+}
+
 resolve_version() {
     local version="$1"
     if [[ -n "$version" ]]; then
@@ -1044,10 +1165,12 @@ main() {
     fi
 
     if [[ "$UPDATE_MODE" == true ]]; then
-        step "Ensuring strongSwan service"
-        setup_strongswan
-        step "Updating archnets node"
-        install_node
+     step "Ensuring strongSwan service"
+     setup_strongswan
+     step "Ensuring mtg-multi (Telegram MTProto)"
+     install_mtg_multi
+     step "Updating archnets node"
+     install_node
         echo ""
         ok "${BOLD}Update finished${PLAIN}"
         return 0
@@ -1058,6 +1181,9 @@ main() {
 
     step "Configuring strongSwan"
     setup_strongswan
+
+    step "Installing mtg-multi (Telegram MTProto)"
+    install_mtg_multi
 
     step "Installing archnets node"
     install_node

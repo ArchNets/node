@@ -362,6 +362,11 @@ type Protocol struct {
 	OpenVPNSndbuf     int    `json:"openvpn_sndbuf"`      // Socket send buffer in bytes (0 = OS autotune)
 	OpenVPNRcvbuf     int    `json:"openvpn_rcvbuf"`      // Socket receive buffer in bytes (0 = OS autotune)
 	OpenVPNTxQueueLen int    `json:"openvpn_txqueuelen"`  // TX queue length (default: 1000)
+
+	// MTProto (Telegram proxy) fields
+	MTProtoFakeTLSDomain string `json:"mtproto_fake_tls_domain"` // FakeTLS fronting hostname (SNI)
+	MTProtoAdTag         string `json:"mtproto_ad_tag"`         // @MTProxybot sponsored-channel ad tag (32 hex chars)
+	MTProtoPublicIP      string `json:"mtproto_public_ip"`      // Public IP advertised to Telegram middle proxies (optional)
 }
 
 func GetServerConfig(c *ClientV2) (*ServerConfigResponse, error) {
