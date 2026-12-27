@@ -33,6 +33,7 @@ type enetPacketConn struct {
 	peerTag  uint16
 	isServer bool
 	seq      atomic.Uint32
+	batch    wrapperBatchBuffers
 }
 
 // NewENetPacketConn wraps a net.PacketConn in unmodified ENet 1.3.18 reliable-command framing.

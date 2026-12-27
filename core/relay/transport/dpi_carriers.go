@@ -18,6 +18,7 @@ type dtls13PacketConn struct {
 	net.PacketConn
 	isServer bool
 	seq      atomic.Uint32
+	batch    wrapperBatchBuffers
 }
 
 // NewDTLS13PacketConn wraps a net.PacketConn in RFC 9147 DTLS 1.3 ApplicationData record framing.
@@ -86,6 +87,7 @@ type quicV1PacketConn struct {
 	dcid     [8]byte
 	isServer bool
 	seq      atomic.Uint32
+	batch    wrapperBatchBuffers
 }
 
 // NewQUICv1PacketConn wraps a net.PacketConn in RFC 9000 QUIC v1 1-RTT short-header framing.
@@ -373,6 +375,7 @@ type srtpPacketConn struct {
 	isServer bool
 	seq      atomic.Uint32
 	ts       atomic.Uint32
+	batch    wrapperBatchBuffers
 }
 
 func NewSRTPPacketConn(pc net.PacketConn, password string, isServer bool) net.PacketConn {
@@ -435,6 +438,7 @@ type wgStealthPacketConn struct {
 	magic    [4]byte
 	isServer bool
 	seq      atomic.Uint32
+	batch    wrapperBatchBuffers
 }
 
 func NewWGStealthPacketConn(pc net.PacketConn, password string, isServer bool) net.PacketConn {
@@ -499,6 +503,7 @@ type dnsCryptPacketConn struct {
 	magic    [4]byte
 	isServer bool
 	seq      atomic.Uint32
+	batch    wrapperBatchBuffers
 }
 
 func NewDNSCryptPacketConn(pc net.PacketConn, password string, isServer bool) net.PacketConn {
@@ -561,6 +566,7 @@ type ntpPacketConn struct {
 	magic    [4]byte
 	isServer bool
 	seq      atomic.Uint32
+	batch    wrapperBatchBuffers
 }
 
 func NewNTPPacketConn(pc net.PacketConn, password string, isServer bool) net.PacketConn {
@@ -619,6 +625,7 @@ type openvpnDCOPacketConn struct {
 	magic    [3]byte
 	isServer bool
 	seq      atomic.Uint32
+	batch    wrapperBatchBuffers
 }
 
 func NewOpenVPNDCOPacketConn(pc net.PacketConn, password string, isServer bool) net.PacketConn {

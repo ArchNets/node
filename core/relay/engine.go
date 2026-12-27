@@ -277,7 +277,7 @@ func (e *Engine) Start() error {
 				useGRE := e.cfg.Transport == "l3-6to4-gre"
 				tunDev, err = transport.OpenKernel6to4Link(e.cfg.TunnelID, e.cfg.Role, localIPStr, peerIPStr, e.cfg.CarrierPort, mtu, e.cfg.L3Iface, e.cfg.L3LocalIP, e.cfg.L3PeerIP, useGRE)
 			}
-		} else if e.cfg.Transport == "l3-udp" {
+		} else if isBatchedL3UDPTransport(e.cfg.Transport) {
 			tunDev, err = transport.OpenL3TUNWithSubnetBatch(e.cfg.TunnelID, e.cfg.Role, e.cfg.Password, mtu, e.cfg.L3Iface, e.cfg.L3LocalIP, e.cfg.L3PeerIP)
 		} else {
 			tunDev, err = transport.OpenL3TUNWithSubnet(e.cfg.TunnelID, e.cfg.Role, e.cfg.Password, mtu, e.cfg.L3Iface, e.cfg.L3LocalIP, e.cfg.L3PeerIP)
@@ -735,6 +735,17 @@ func (e *Engine) startEntry() error {
 	}
 
 	return nil
+}
+
+// isBatchedL3UDPTransport reports whether this direct-TUN UDP transport has a
+// batch-capable framing wrapper and should use the VNET_HDR TUN + GSO/recvmmsg
+// fast path. Stream/pool transports and ICMP/raw-IP carriers are excluded.
+func isBatchedL3UDPTransport(tr string) bool {
+	switch tr {
+	case "l3-udp", "l3-dtls", "l3-quic-v1", "l3-enet", "l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp":
+		return true
+	}
+	return false
 }
 
 func (e *Engine) isQuicTransport() bool {

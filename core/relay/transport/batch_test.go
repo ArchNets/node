@@ -129,6 +129,68 @@ func TestOpenBaseUDPEmptyHostUsesIPv4Batch(t *testing.T) {
 	}
 }
 
+func TestDirectTUNUDPWrapperBatches(t *testing.T) {
+	type wrapperFactory func(pc net.PacketConn, isServer bool) net.PacketConn
+	wrappers := []struct {
+		name string
+		mk   wrapperFactory
+	}{
+		{"dtls", func(pc net.PacketConn, s bool) net.PacketConn { return NewDTLS13PacketConn(pc, s) }},
+		{"quicv1", func(pc net.PacketConn, s bool) net.PacketConn { return NewQUICv1PacketConn(pc, "pw", s) }},
+		{"srtp", func(pc net.PacketConn, s bool) net.PacketConn { return NewSRTPPacketConn(pc, "pw", s) }},
+		{"wgstealth", func(pc net.PacketConn, s bool) net.PacketConn { return NewWGStealthPacketConn(pc, "pw", s) }},
+		{"dnscrypt", func(pc net.PacketConn, s bool) net.PacketConn { return NewDNSCryptPacketConn(pc, "pw", s) }},
+		{"ntp", func(pc net.PacketConn, s bool) net.PacketConn { return NewNTPPacketConn(pc, "pw", s) }},
+		{"openvpndco", func(pc net.PacketConn, s bool) net.PacketConn { return NewOpenVPNDCOPacketConn(pc, "pw", s) }},
+		{"enet", func(pc net.PacketConn, s bool) net.PacketConn { return NewENetPacketConn(pc, "pw", s) }},
+	}
+	for _, tc := range wrappers {
+		t.Run(tc.name, func(t *testing.T) {
+			srvBase, cliBase := listenBatchUDP(t)
+			_ = srvBase.SetDeadline(time.Now().Add(2 * time.Second))
+			_ = cliBase.SetDeadline(time.Now().Add(2 * time.Second))
+			srv := tc.mk(srvBase, true)
+			cli := tc.mk(cliBase, false)
+			srvB, ok1 := srv.(PacketBatchConn)
+			cliB, ok2 := cli.(PacketBatchConn)
+			if !ok1 || !ok2 {
+				t.Fatalf("wrapper does not implement PacketBatchConn: srv=%v cli=%v", ok1, ok2)
+			}
+			want := [][]byte{
+				bytes.Repeat([]byte("a"), 900),
+				bytes.Repeat([]byte("b"), 900),
+				bytes.Repeat([]byte("c"), 900),
+			}
+			if n, err := cliB.WriteBatch(want, srv.LocalAddr()); err != nil || n != len(want) {
+				t.Fatalf("WriteBatch: n=%d err=%v", n, err)
+			}
+			bufs := [][]byte{make([]byte, 2048), make([]byte, 2048), make([]byte, 2048)}
+			sizes := make([]int, 3)
+			froms := make([]net.Addr, 3)
+			got := 0
+			seen := map[byte]bool{}
+			for got < len(want) {
+				n, err := srvB.ReadBatch(bufs, sizes, froms)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < n; i++ {
+					if sizes[i] != 900 {
+						t.Fatalf("size=%d want 900", sizes[i])
+					}
+					seen[bufs[i][0]] = true
+					got++
+				}
+			}
+			for _, p := range want {
+				if !seen[p[0]] {
+					t.Fatalf("missing payload %q", p[0])
+				}
+			}
+		})
+	}
+}
+
 func TestFECPacketConnBatchRoundTrip(t *testing.T) {
 	srv, cli := listenBatchUDP(t)
 	_ = cli.SetDeadline(time.Now().Add(3 * time.Second))
