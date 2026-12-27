@@ -80,6 +80,7 @@ type TunnelController struct {
 	logger                *log.Entry
 	forwarderLogFile      *os.File
 	lastConfigHash        string
+	lastCoreMTU           int
 	lastRestartTs         map[int]int64
 	lastRestartMu         sync.Mutex
 	lastQuickReportUnixNs atomic.Int64
@@ -102,16 +103,16 @@ func NewTunnelController(apiClient *panel.ClientV2, serverId int, nodeConfig *co
 	}
 
 	tc := &TunnelController{
-		tag:                  tag,
-		apiClient:            apiClient,
-		serverId:             serverId,
-		nodeConfig:           nodeConfig,
-		tunnelDir:            TunnelDir,
-		forwarderProcesses:   make(map[int]*exec.Cmd),
-		lastRestartTs:        make(map[int]int64),
-		logger:               log.WithField("tag", tag),
-		relayDriver:          relayDrv,
-		xrayInstances:        make(map[int]*core.Instance),
+		tag:                tag,
+		apiClient:          apiClient,
+		serverId:           serverId,
+		nodeConfig:         nodeConfig,
+		tunnelDir:          TunnelDir,
+		forwarderProcesses: make(map[int]*exec.Cmd),
+		lastRestartTs:      make(map[int]int64),
+		logger:             log.WithField("tag", tag),
+		relayDriver:        relayDrv,
+		xrayInstances:      make(map[int]*core.Instance),
 	}
 	relayDrv.SetOnPoolActive(func(_ int) {
 		tc.triggerImmediateStatusReport()
@@ -562,7 +563,15 @@ func (c *TunnelController) applyConfig(data *panel.TunnelData) error {
 
 	// Apply per-server CoreConfig (MTU / TCP MSS clamping)
 	if data.CoreConfig != nil {
+		prevMTU := c.lastCoreMTU
 		transport.SetConfiguredMTU(data.CoreConfig.MTU)
+		if data.CoreConfig.MTU > 0 {
+			if prevMTU > 0 && prevMTU != data.CoreConfig.MTU {
+				c.relayDriver.ApplyConfiguredMTU(data.CoreConfig.MTU)
+				c.logger.WithFields(log.Fields{"oldMTU": prevMTU, "newMTU": data.CoreConfig.MTU}).Info("Applied updated server MTU to running relay tunnels")
+			}
+			c.lastCoreMTU = data.CoreConfig.MTU
+		}
 	}
 
 	// Update dynamic SNI origins pushed from backend
@@ -1042,7 +1051,7 @@ func (c *TunnelController) buildXrayJSON(t panel.TunnelInfo, cfg *panel.XrayTunn
 			if f.ListenIP != "" {
 				listen = f.ListenIP
 			} else if cfg.ListenIP != "" {
-				// Fallback to global ListenIP ONLY for backward compatibility 
+				// Fallback to global ListenIP ONLY for backward compatibility
 				// (ideally dokodemo-door should bind to 0.0.0.0 by default)
 				listen = cfg.ListenIP
 			}

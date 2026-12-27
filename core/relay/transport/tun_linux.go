@@ -134,6 +134,26 @@ func (d *L3TUNDevice) Name() string    { return d.name }
 func (d *L3TUNDevice) LocalIP() string { return d.localIP }
 func (d *L3TUNDevice) PeerIP() string  { return d.peerIP }
 
+// SetMTU updates the running TUN interface MTU and refreshes TCPMSS clamp rules live.
+func (d *L3TUNDevice) SetMTU(mtu int) error {
+	if d.closed.Load() {
+		return os.ErrClosed
+	}
+	if mtu <= 0 || mtu > 1440 {
+		mtu = defaultL3MTU
+	}
+	if err := exec.Command("ip", "link", "set", "dev", d.name, "mtu", strconv.Itoa(mtu)).Run(); err != nil {
+		return err
+	}
+	d.mtu = mtu
+	d.mss = mtu - 40
+	if !d.isKernelGRE {
+		d.removeMSSClamp()
+		d.applyMSSClamp()
+	}
+	return nil
+}
+
 // SetSender sets the function that transmits sealed L3 GRE frames over the active carrier.
 func (d *L3TUNDevice) SetSender(fn func([]byte) error) {
 	d.txHook.Store(&fn)

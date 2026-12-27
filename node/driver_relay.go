@@ -440,7 +440,7 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		Forwarders:          forwarderRules,
 		PoolManaged:         t.EntryPoolId > 0 || t.ExitPoolId > 0,
 		Draining:            t.Draining,
-		Logger:              d.logger,
+		Logger:              d.logger.WithField("tunnelId", t.Id),
 		OnProbeSample:       d.QueueProbeSample,
 		OnPoolActive:        d.handlePoolActive,
 		OnBenchmarkCoord:    d.handleBenchmarkCoord,
@@ -906,4 +906,22 @@ func (d *RelayDriver) GetEngine(tunnelId int) *relay.Engine {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.engines[tunnelId]
+}
+
+// ApplyConfiguredMTU propagates a changed server-wide tunnel MTU to all running relay engines.
+func (d *RelayDriver) ApplyConfiguredMTU(mtu int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, eng := range d.engines {
+		if eng != nil {
+			eng.ApplyServerMTU(mtu)
+		}
+	}
+	for _, list := range d.extraEngines {
+		for _, eng := range list {
+			if eng != nil {
+				eng.ApplyServerMTU(mtu)
+			}
+		}
+	}
 }

@@ -509,6 +509,30 @@ func (e *Engine) isDirect() bool {
 	return strings.ToLower(e.cfg.Direction) == "direct"
 }
 
+// ApplyServerMTU live-updates running L3 TUN interfaces that inherit the server-wide MTU
+// (i.e. tunnels without an explicit per-tunnel l3_mtu). Explicit l3_mtu tunnels are left untouched.
+func (e *Engine) ApplyServerMTU(baseMTU int) {
+	if baseMTU <= 0 {
+		return
+	}
+	e.mu.Lock()
+	tunDev := e.l3TunDev
+	explicit := e.cfg.L3MTU > 0
+	e.mu.Unlock()
+	if tunDev == nil || explicit {
+		return
+	}
+	mtu := baseMTU
+	if e.cfg.KCPDataShards > 0 && e.cfg.KCPParityShards > 0 && mtu > 1312 {
+		mtu -= transport.FECOverhead
+	}
+	if err := tunDev.SetMTU(mtu); err != nil {
+		e.logger.WithFields(log.Fields{"iface": tunDev.Name(), "mtu": mtu, "err": err}).Warn("[Relay] Failed to apply updated server MTU to L3 TUN")
+		return
+	}
+	e.logger.WithFields(log.Fields{"iface": tunDev.Name(), "mtu": mtu}).Info("[Relay] Applied updated server MTU to L3 TUN")
+}
+
 // Close gracefully stops all listeners, pooled connections, and active streams.
 func (e *Engine) Close() error {
 	e.alive.Store(false)
