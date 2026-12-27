@@ -253,12 +253,40 @@ func (d *L3TUNDevice) InjectWireBatch(wires [][]byte) error {
 		return nil
 	}
 	pkts := d.writePkts[:0]
-	for _, wire := range wires {
-		ipPkt, err := d.reassembler.ProcessFrame(d.aead, wire)
-		if err != nil || ipPkt == nil {
-			continue
+	if len(wires) >= 2 {
+		outs := make([][]byte, len(wires))
+		var tasks []func()
+		for i, wire := range wires {
+			if len(wire) > 0 && wire[0] == 0x01 {
+				idx, w := i, wire
+				tasks = append(tasks, func() {
+					if p, err := OpenL3GREPacket(d.aead, w); err == nil {
+						outs[idx] = p
+					}
+				})
+			}
 		}
-		pkts = append(pkts, ipPkt)
+		runL3Tasks(tasks)
+		for _, p := range outs {
+			if len(p) > 0 {
+				pkts = append(pkts, p)
+			}
+		}
+		for _, wire := range wires {
+			if len(wire) > 0 && wire[0] != 0x01 {
+				if ipPkt, err := d.reassembler.ProcessFrame(d.aead, wire); err == nil && ipPkt != nil {
+					pkts = append(pkts, ipPkt)
+				}
+			}
+		}
+	} else {
+		for _, wire := range wires {
+			ipPkt, err := d.reassembler.ProcessFrame(d.aead, wire)
+			if err != nil || ipPkt == nil {
+				continue
+			}
+			pkts = append(pkts, ipPkt)
+		}
 	}
 	if len(pkts) == 0 {
 		d.writePkts = pkts[:0]
@@ -323,6 +351,34 @@ func (d *L3TUNDevice) readPumpLoop() {
 	}
 }
 
+var l3TaskCh = make(chan func(), 256)
+
+func init() {
+	for i := 0; i < 4; i++ {
+		go func() {
+			for fn := range l3TaskCh {
+				fn()
+			}
+		}()
+	}
+}
+
+func runL3Tasks(tasks []func()) {
+	if len(tasks) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(len(tasks))
+	for _, t := range tasks {
+		fn := t
+		l3TaskCh <- func() {
+			fn()
+			wg.Done()
+		}
+	}
+	wg.Wait()
+}
+
 func (d *L3TUNDevice) readPumpLoopBatch() {
 	bufs := make([][]byte, batchTUNReadWidth)
 	for i := range bufs {
@@ -338,31 +394,20 @@ func (d *L3TUNDevice) readPumpLoopBatch() {
 			frames = frames[:0]
 			if n >= 2 {
 				res := make([][][]byte, n)
-				work := 4
-				if n < work {
-					work = n
-				}
-				idxCh := make(chan int, n)
+				tasks := make([]func(), 0, n)
 				for i := 0; i < n; i++ {
-					if sizes[i] >= 20 {
-						idxCh <- i
+					if sizes[i] < 20 {
+						continue
 					}
-				}
-				close(idxCh)
-				var wg sync.WaitGroup
-				for w := 0; w < work; w++ {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						for i := range idxCh {
-							seq := d.txCounter.Add(1)
-							if fs, sErr := SealL3GREFragments(d.aead, seq, bufs[i][:sizes[i]]); sErr == nil {
-								res[i] = fs
-							}
+					idx := i
+					tasks = append(tasks, func() {
+						seq := d.txCounter.Add(1)
+						if fs, sErr := SealL3GREFragments(d.aead, seq, bufs[idx][:sizes[idx]]); sErr == nil {
+							res[idx] = fs
 						}
-					}()
+					})
 				}
-				wg.Wait()
+				runL3Tasks(tasks)
 				for i := range res {
 					if len(res[i]) > 0 {
 						frames = append(frames, res[i]...)
