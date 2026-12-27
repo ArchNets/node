@@ -806,7 +806,8 @@ func (e *Engine) startL3RawPump() error {
 	isServer := e.cfg.Role == "entry"
 	var rawConn net.PacketConn
 	var err error
-	if e.cfg.Transport == "l3-udp" && e.cfg.UseStripe && e.cfg.StripeConnections > 1 {
+	isMultiUDP := e.cfg.Transport == "l3-udp" && e.cfg.UseStripe && e.cfg.StripeConnections > 1
+	if isMultiUDP {
 		rawConn, err = transport.OpenMultiL3UDPCarrier(e.cfg.ListenIP, e.cfg.CarrierPort, e.cfg.StripeConnections, isServer)
 	} else {
 		rawConn, err = transport.OpenL3RawCarrier(e.cfg.Transport, e.cfg.ListenIP, e.cfg.Password, e.cfg.CarrierPort, isServer, spoofOpts)
@@ -831,12 +832,20 @@ func (e *Engine) startL3RawPump() error {
 		parityShards = 0
 	}
 	if dataShards > 0 && parityShards > 0 {
-		if fecConn, fErr := transport.NewFECPacketConnWithSecret(rawConn, dataShards, parityShards, e.cfg.Password); fErr == nil {
+		var fecConn net.PacketConn
+		var fErr error
+		if isMultiUDP {
+			fecConn, fErr = transport.NewMultiFECPacketConn(rawConn, dataShards, parityShards, e.cfg.Password)
+		} else {
+			fecConn, fErr = transport.NewFECPacketConnWithSecret(rawConn, dataShards, parityShards, e.cfg.Password)
+		}
+		if fErr == nil {
 			rawConn = fecConn
 			e.logger.WithFields(log.Fields{
 				"dataShards":   dataShards,
 				"parityShards": parityShards,
 				"transport":    e.cfg.Transport,
+				"multiCarrier": isMultiUDP,
 			}).Info("[Relay] Stateless UDPspeeder Reed-Solomon FEC decorator active on L3 carrier")
 		}
 	}

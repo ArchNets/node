@@ -336,14 +336,48 @@ func (d *L3TUNDevice) readPumpLoopBatch() {
 		if n > 0 {
 			consecutiveErrs = 0
 			frames = frames[:0]
-			for i := 0; i < n; i++ {
-				if sizes[i] < 20 {
-					continue
+			if n >= 2 {
+				res := make([][][]byte, n)
+				work := 4
+				if n < work {
+					work = n
 				}
-				seq := d.txCounter.Add(1)
-				fs, sErr := SealL3GREFragments(d.aead, seq, bufs[i][:sizes[i]])
-				if sErr == nil {
-					frames = append(frames, fs...)
+				idxCh := make(chan int, n)
+				for i := 0; i < n; i++ {
+					if sizes[i] >= 20 {
+						idxCh <- i
+					}
+				}
+				close(idxCh)
+				var wg sync.WaitGroup
+				for w := 0; w < work; w++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for i := range idxCh {
+							seq := d.txCounter.Add(1)
+							if fs, sErr := SealL3GREFragments(d.aead, seq, bufs[i][:sizes[i]]); sErr == nil {
+								res[i] = fs
+							}
+						}
+					}()
+				}
+				wg.Wait()
+				for i := range res {
+					if len(res[i]) > 0 {
+						frames = append(frames, res[i]...)
+					}
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					if sizes[i] < 20 {
+						continue
+					}
+					seq := d.txCounter.Add(1)
+					fs, sErr := SealL3GREFragments(d.aead, seq, bufs[i][:sizes[i]])
+					if sErr == nil {
+						frames = append(frames, fs...)
+					}
 				}
 			}
 			if len(frames) > 0 {

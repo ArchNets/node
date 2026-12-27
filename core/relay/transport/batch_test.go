@@ -305,6 +305,9 @@ func TestMultiUDPCarrierBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := 0; i < n; i++ {
+			if sizes[i] == 1 && bufs[i][0] == 0 {
+				continue
+			}
 			seen[bufs[i][0]] = true
 			total++
 		}
@@ -329,6 +332,79 @@ func TestMultiUDPCarrierBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		total += n
+	}
+}
+
+func TestMultiFECCarrierBatch(t *testing.T) {
+	var entryRaw net.PacketConn
+	var base int
+	for cand := 43000; cand < 46000; cand += 4 {
+		e, err := OpenMultiL3UDPCarrier("127.0.0.1", cand, 4, true)
+		if err == nil {
+			entryRaw = e
+			base = cand
+			break
+		}
+	}
+	if entryRaw == nil {
+		t.Fatal("no free port range")
+	}
+	exitRaw, err := OpenMultiL3UDPCarrier("127.0.0.1", base, 4, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryPc, err := NewMultiFECPacketConn(entryRaw, 10, 2, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer entryPc.Close()
+	exitPc, err := NewMultiFECPacketConn(exitRaw, 10, 2, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exitPc.Close()
+	entryB := entryPc.(PacketBatchConn)
+	exitB := exitPc.(PacketBatchConn)
+	_ = entryPc.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = exitPc.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := exitPc.WriteTo([]byte{0}, entryPc.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	bufs := make([][]byte, 32)
+	for i := range bufs {
+		bufs[i] = make([]byte, 4096)
+	}
+	sizes := make([]int, 32)
+	froms := make([]net.Addr, 32)
+	ka := 0
+	for ka < 4 {
+		got, err := entryB.ReadBatch(bufs, sizes, froms)
+		if err != nil {
+			t.Fatalf("ka err=%v", err)
+		}
+		ka += got
+	}
+	want := make([][]byte, 15)
+	for i := range want {
+		want[i] = bytes.Repeat([]byte{byte('A' + i)}, 500+i)
+	}
+	if n, err := exitB.WriteBatch(want, entryPc.LocalAddr()); err != nil || n != len(want) {
+		t.Fatalf("wb: n=%d err=%v", n, err)
+	}
+	seen := map[byte]bool{}
+	total := 0
+	for total < len(want) {
+		n, err := entryB.ReadBatch(bufs, sizes, froms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			seen[bufs[i][0]] = true
+			total++
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("got %d/%d", len(seen), len(want))
 	}
 }
 
