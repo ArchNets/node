@@ -210,7 +210,9 @@ func (r *L3FragmentReassembler) ProcessFrame(aead cipher.AEAD, frame []byte) ([]
 		}
 
 		if entry.chunks[idx] == nil {
-			entry.chunks[idx] = chunk
+			// Copy the chunk: callers reuse their read buffer across packets, so storing
+			// a slice reference here would corrupt pending fragments on the next ReadFrom.
+			entry.chunks[idx] = append([]byte(nil), chunk...)
 			entry.arrived++
 		}
 
