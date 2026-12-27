@@ -68,7 +68,8 @@ func DefaultQuicConfig() *quic.Config {
 		MaxIncomingStreams:             4096,
 		MaxIncomingUniStreams:          1024,
 		KeepAlivePeriod:                15 * time.Second,
-		MaxIdleTimeout:                 60 * time.Second,
+		HandshakeIdleTimeout:           20 * time.Second,
+		MaxIdleTimeout:                 90 * time.Second,
 		InitialStreamReceiveWindow:     4 * 1024 * 1024,
 		MaxStreamReceiveWindow:         16 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 8 * 1024 * 1024,
@@ -132,7 +133,7 @@ func DialQuicSession(ctx context.Context, addr, sni string) (*quic.Conn, error) 
 	_ = udpConn.SetWriteBuffer(8 * 1024 * 1024)
 
 	tlsCfg := buildSelfSignedQuicClientTLSConfig(sni)
-	dialCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	qConn, err := quic.Dial(dialCtx, udpConn, udpAddr, tlsCfg, DefaultQuicConfig())
 	if err != nil {
@@ -158,13 +159,13 @@ func OpenQuicCarrierStream(ctx context.Context, qConn *quic.Conn, sni, password 
 		return nil, err
 	}
 
-	openCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	openCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	stream, err := qConn.OpenStreamSync(openCtx)
 	if err != nil {
 		return nil, err
 	}
-	_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = stream.SetDeadline(time.Now().Add(8 * time.Second))
 	if _, err := stream.Write(token[:]); err != nil {
 		_ = stream.Close()
 		return nil, fmt.Errorf("quic write auth token: %w", err)

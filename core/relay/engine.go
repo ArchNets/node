@@ -2384,7 +2384,7 @@ func (e *Engine) exitPoolLoop() {
 }
 
 func (e *Engine) exitMaxConcurrentDials() int64 {
-	if e.isMuxTransport() || e.isQuicTransport() {
+	if e.isMuxTransport() {
 		return 8
 	}
 	return 32
@@ -2468,6 +2468,44 @@ func (e *Engine) dialMuxCarrier() (net.Conn, error) {
 	return stream, nil
 }
 
+// healthyQuicConn returns any established QUIC carrier connection. QUIC streams
+// are multiplexed (up to 4096 per connection), so reusing a healthy session is far
+// cheaper than letting a dial land on a shard whose handshake is still retrying on
+// a lossy path.
+func (e *Engine) healthyQuicConn() *quic.Conn {
+	for i := 0; i < carrierShardCount; i++ {
+		e.quicShardMu[i].Lock()
+		c := e.activeQuicShards[i]
+		e.quicShardMu[i].Unlock()
+		if c != nil && c.Context().Err() == nil {
+			return c
+		}
+	}
+	return nil
+}
+
+func (e *Engine) dropQuicConn(qConn *quic.Conn) {
+	if qConn == nil {
+		return
+	}
+	for i := 0; i < carrierShardCount; i++ {
+		e.quicShardMu[i].Lock()
+		if e.activeQuicShards[i] == qConn {
+			e.activeQuicShards[i] = nil
+		}
+		e.quicShardMu[i].Unlock()
+	}
+	_ = qConn.CloseWithError(0, "quic carrier replaced")
+}
+
+func (e *Engine) openQuicStreamOn(qConn *quic.Conn) (net.Conn, error) {
+	stream, err := transport.OpenQuicCarrierStream(e.ctx, qConn, e.cfg.SNI, e.cfg.Password)
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
 func (e *Engine) dialQuicCarrier() (net.Conn, error) {
 	candidates := e.targetDialIPs()
 	if len(candidates) == 0 {
@@ -2475,32 +2513,62 @@ func (e *Engine) dialQuicCarrier() (net.Conn, error) {
 	}
 	addr := net.JoinHostPort(candidates[0], strconv.Itoa(e.cfg.CarrierPort))
 
-	idx := int((e.quicShardRR.Add(1) - 1) % carrierShardCount)
-	e.quicShardMu[idx].Lock()
-	defer e.quicShardMu[idx].Unlock()
-
-	qConn := e.activeQuicShards[idx]
-	if qConn == nil || qConn.Context().Err() != nil {
-		newConn, err := transport.DialQuicSession(e.ctx, addr, e.cfg.SNI)
-		if err != nil {
-			return nil, err
+	// First try any healthy multiplexed session before dialing a new handshake.
+	if qConn := e.healthyQuicConn(); qConn != nil {
+		stream, err := e.openQuicStreamOn(qConn)
+		if err == nil {
+			return stream, nil
 		}
-		e.activeQuicShards[idx] = newConn
-		qConn = newConn
+		e.dropQuicConn(qConn)
 	}
 
-	stream, err := transport.OpenQuicCarrierStream(e.ctx, qConn, e.cfg.SNI, e.cfg.Password)
+	idx := int((e.quicShardRR.Add(1) - 1) % carrierShardCount)
+	e.quicShardMu[idx].Lock()
+	qConn := e.activeQuicShards[idx]
+	if qConn != nil && qConn.Context().Err() != nil {
+		_ = qConn.CloseWithError(0, "quic carrier closed")
+		e.activeQuicShards[idx] = nil
+		qConn = nil
+	}
+	if qConn != nil {
+		e.quicShardMu[idx].Unlock()
+		stream, err := e.openQuicStreamOn(qConn)
+		if err == nil {
+			return stream, nil
+		}
+		e.dropQuicConn(qConn)
+		return nil, err
+	}
+	e.quicShardMu[idx].Unlock()
+
+	// Another dial may have established a session while we were deciding; re-check.
+	if other := e.healthyQuicConn(); other != nil {
+		stream, err := e.openQuicStreamOn(other)
+		if err == nil {
+			return stream, nil
+		}
+		e.dropQuicConn(other)
+	}
+
+	// Dial without holding the shard lock: QUIC Initial packets can be lost on a
+	// lossy path and a single 20 s timeout must not serialize all 32 pool dials.
+	newConn, err := transport.DialQuicSession(e.ctx, addr, e.cfg.SNI)
 	if err != nil {
-		_ = qConn.CloseWithError(0, "stream open failed")
-		if e.activeQuicShards[idx] == qConn {
-			e.activeQuicShards[idx] = nil
-		}
-		retryConn, rErr := transport.DialQuicSession(e.ctx, addr, e.cfg.SNI)
-		if rErr != nil {
-			return nil, rErr
-		}
-		e.activeQuicShards[idx] = retryConn
-		return transport.OpenQuicCarrierStream(e.ctx, retryConn, e.cfg.SNI, e.cfg.Password)
+		return nil, err
+	}
+	e.quicShardMu[idx].Lock()
+	existing := e.activeQuicShards[idx]
+	if existing != nil && existing.Context().Err() == nil {
+		e.quicShardMu[idx].Unlock()
+		_ = newConn.CloseWithError(0, "duplicate quic session")
+		return e.openQuicStreamOn(existing)
+	}
+	e.activeQuicShards[idx] = newConn
+	e.quicShardMu[idx].Unlock()
+	stream, err := e.openQuicStreamOn(newConn)
+	if err != nil {
+		e.dropQuicConn(newConn)
+		return nil, err
 	}
 	return stream, nil
 }
