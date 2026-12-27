@@ -804,7 +804,13 @@ func (e *Engine) startL3RawPump() error {
 		Interface:   e.cfg.SpoofInterface,
 	}
 	isServer := e.cfg.Role == "entry"
-	rawConn, err := transport.OpenL3RawCarrier(e.cfg.Transport, e.cfg.ListenIP, e.cfg.Password, e.cfg.CarrierPort, isServer, spoofOpts)
+	var rawConn net.PacketConn
+	var err error
+	if e.cfg.Transport == "l3-udp" && e.cfg.UseStripe && e.cfg.StripeConnections > 1 {
+		rawConn, err = transport.OpenMultiL3UDPCarrier(e.cfg.ListenIP, e.cfg.CarrierPort, e.cfg.StripeConnections, isServer)
+	} else {
+		rawConn, err = transport.OpenL3RawCarrier(e.cfg.Transport, e.cfg.ListenIP, e.cfg.Password, e.cfg.CarrierPort, isServer, spoofOpts)
+	}
 	if err != nil {
 		return err
 	}

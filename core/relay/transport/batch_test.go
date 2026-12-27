@@ -239,6 +239,99 @@ func TestCreativeProfilesBatchRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMultiUDPCarrierBatch(t *testing.T) {
+	var entry, exit net.PacketConn
+	var base int
+	for cand := 42000; cand < 45000; cand += 4 {
+		e, err := OpenMultiL3UDPCarrier("127.0.0.1", cand, 4, true)
+		if err == nil {
+			entry = e
+			base = cand
+			break
+		}
+	}
+	if entry == nil {
+		t.Fatal("no free 4-port range")
+	}
+	defer entry.Close()
+	var err error
+	exit, err = OpenMultiL3UDPCarrier("127.0.0.1", base, 4, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exit.Close()
+	eb := entry.(*multiUDPConn)
+	exitB := exit.(PacketBatchConn)
+	entryB := entry.(PacketBatchConn)
+	_ = entry.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = exit.SetDeadline(time.Now().Add(3 * time.Second))
+	// keepalive broadcast lets entry learn all exit peer ports
+	if _, err := exit.WriteTo([]byte{0}, entry.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	bufs := make([][]byte, 16)
+	for i := range bufs {
+		bufs[i] = make([]byte, 2048)
+	}
+	sizes := make([]int, 16)
+	froms := make([]net.Addr, 16)
+	got, err := eb.ReadBatch(bufs, sizes, froms)
+	if err != nil || got < 1 {
+		t.Fatalf("keepalive: got=%d err=%v", got, err)
+	}
+	for i := 0; i < got; i++ {
+		if sizes[i] != 1 {
+			t.Fatalf("keepalive size=%d", sizes[i])
+		}
+	}
+	// all four entry->exit peer ports must now be learned
+	for i := 0; i < 4; i++ {
+		if eb.peers[i] == nil {
+			t.Fatalf("peer %d not learned", i)
+		}
+	}
+	want := make([][]byte, 12)
+	for i := range want {
+		want[i] = bytes.Repeat([]byte{byte('a' + i)}, 600)
+	}
+	if n, err := exitB.WriteBatch(want, entry.LocalAddr()); err != nil || n != len(want) {
+		t.Fatalf("exit WriteBatch: n=%d err=%v", n, err)
+	}
+	seen := map[byte]bool{}
+	total := 0
+	for total < len(want) {
+		n, err := eb.ReadBatch(bufs, sizes, froms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			seen[bufs[i][0]] = true
+			total++
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("entry got %d/%d distinct", len(seen), len(want))
+	}
+	// entry->exit using learned peers
+	if n, err := entryB.WriteBatch(want[:8], entry.LocalAddr()); err != nil || n != 8 {
+		t.Fatalf("entry WriteBatch: n=%d err=%v", n, err)
+	}
+	ebufs := make([][]byte, 8)
+	for i := range ebufs {
+		ebufs[i] = make([]byte, 2048)
+	}
+	esizes := make([]int, 8)
+	efroms := make([]net.Addr, 8)
+	total = 0
+	for total < 8 {
+		n, err := exit.(*multiUDPConn).ReadBatch(ebufs, esizes, efroms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += n
+	}
+}
+
 func TestFECPacketConnBatchRoundTrip(t *testing.T) {
 	srv, cli := listenBatchUDP(t)
 	_ = cli.SetDeadline(time.Now().Add(3 * time.Second))
