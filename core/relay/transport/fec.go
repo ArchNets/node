@@ -175,6 +175,13 @@ type FECPacketConn struct {
 	closed        atomic.Bool
 	closeCh       chan struct{}
 
+	// Reused buffers for batched encode/decode (PacketBatchConn).
+	batchFrames      [][]byte
+	batchFrameSlices [][]byte
+	batchRawBufs     [][]byte
+	batchRawSizes    []int
+	batchRawFroms    []net.Addr
+
 	StatsDataPackets      atomic.Uint64
 	StatsParityPackets    atomic.Uint64
 	StatsRecoveredPackets atomic.Uint64

@@ -1491,11 +1491,18 @@ func openBaseUDPPacketConn(bindHost string, port int, isServer bool) (net.Packet
 		listenPort = 0
 	}
 	uAddr := &net.UDPAddr{IP: net.ParseIP(bindHost), Port: listenPort}
-	uConn, err := net.ListenUDP("udp", uAddr)
+	network := "udp"
+	if uAddr.IP == nil {
+		// Empty listen host: bind IPv4 explicitly so the batched carrier can use
+		// sockaddr_in / recvmmsg / sendmmsg / UDP_SEGMENT.
+		uAddr.IP = net.IPv4zero
+		network = "udp4"
+	}
+	uConn, err := net.ListenUDP(network, uAddr)
 	if err != nil {
 		if !isServer {
-			uAddr = &net.UDPAddr{IP: net.ParseIP(bindHost), Port: 0}
-			uConn, err = net.ListenUDP("udp", uAddr)
+			uAddr = &net.UDPAddr{IP: uAddr.IP, Port: 0}
+			uConn, err = net.ListenUDP(network, uAddr)
 			if err != nil {
 				return nil, err
 			}
@@ -1505,7 +1512,7 @@ func openBaseUDPPacketConn(bindHost string, port int, isServer bool) (net.Packet
 	}
 	_ = uConn.SetReadBuffer(8 * 1024 * 1024)
 	_ = uConn.SetWriteBuffer(8 * 1024 * 1024)
-	return uConn, nil
+	return newBatchUDPConn(uConn), nil
 }
 
 // ListenDTLSCarrier starts a DTLS 1.3-framed UDP packet carrier listener.

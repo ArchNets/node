@@ -44,6 +44,9 @@ var (
 	testEncryption   string
 	testDownTrans    string
 	testDownPort     int
+	testKCPData     int
+	testKCPParity   int
+	testL3MTU       int
 )
 
 var testTransportCmd = &cobra.Command{
@@ -99,6 +102,9 @@ func init() {
 	testTransportCmd.Flags().BoolVar(&testFwdStrict, "flow-strict", false, "Flow gate strict disconnect on limit")
 	testTransportCmd.Flags().IntVar(&testFwdStall, "flow-stall", 20, "Flow gate stall timeout in seconds (default: 20)")
 
+	testTransportCmd.Flags().IntVar(&testKCPData, "kcp-datashards", 0, "L3 FEC data shards (0=default, -1=disable)")
+	testTransportCmd.Flags().IntVar(&testKCPParity, "kcp-parityshards", 0, "L3 FEC parity shards (0=default, -1=disable)")
+	testTransportCmd.Flags().IntVar(&testL3MTU, "l3-mtu", 0, "L3 inner MTU before FEC overhead (0=default)")
 	command.AddCommand(testTransportCmd)
 }
 
@@ -228,6 +234,9 @@ func runTestTransport() {
 		MinHeldConnections:  4,
 		CertMode:           certMode,
 		Forwarders:         forwarders,
+		KCPDataShards:       testKCPData,
+		KCPParityShards:     testKCPParity,
+		L3MTU:               testL3MTU,
 		Logger:             log.WithField("transport", testTransport),
 	}
 

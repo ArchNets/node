@@ -277,6 +277,8 @@ func (e *Engine) Start() error {
 				useGRE := e.cfg.Transport == "l3-6to4-gre"
 				tunDev, err = transport.OpenKernel6to4Link(e.cfg.TunnelID, e.cfg.Role, localIPStr, peerIPStr, e.cfg.CarrierPort, mtu, e.cfg.L3Iface, e.cfg.L3LocalIP, e.cfg.L3PeerIP, useGRE)
 			}
+		} else if e.cfg.Transport == "l3-udp" {
+			tunDev, err = transport.OpenL3TUNWithSubnetBatch(e.cfg.TunnelID, e.cfg.Role, e.cfg.Password, mtu, e.cfg.L3Iface, e.cfg.L3LocalIP, e.cfg.L3PeerIP)
 		} else {
 			tunDev, err = transport.OpenL3TUNWithSubnet(e.cfg.TunnelID, e.cfg.Role, e.cfg.Password, mtu, e.cfg.L3Iface, e.cfg.L3LocalIP, e.cfg.L3PeerIP)
 		}
@@ -872,9 +874,75 @@ func (e *Engine) startL3RawPump() error {
 		return wErr
 	})
 
+	if bw, ok := rawConn.(transport.PacketBatchConn); ok && e.l3TunDev != nil && e.l3TunDev.BatchEnabled() {
+		e.l3TunDev.SetBatchSender(func(frames [][]byte) error {
+			dst := e.l3PeerAddr.Load()
+			if dst == nil {
+				return errors.New("l3: peer public IP not yet known")
+			}
+			total := 0
+			for _, f := range frames {
+				total += len(f)
+			}
+			if _, wErr := bw.WriteBatch(frames, dst); wErr != nil {
+				return wErr
+			}
+			e.Stats.AddUpload(int64(total))
+			return nil
+		})
+	}
+
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
+		if br, ok := rawConn.(transport.PacketBatchConn); ok && e.l3TunDev != nil && e.l3TunDev.BatchEnabled() {
+			const batchN = 32
+			bufs := make([][]byte, batchN)
+			for i := range bufs {
+				bufs[i] = make([]byte, 4096)
+			}
+			sizes := make([]int, batchN)
+			froms := make([]net.Addr, batchN)
+			frames := make([][]byte, 0, batchN)
+			for {
+				n, rErr := br.ReadBatch(bufs, sizes, froms)
+				if rErr != nil {
+					if !e.alive.Load() || errors.Is(rErr, net.ErrClosed) {
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+					continue
+				}
+				if n <= 0 {
+					continue
+				}
+				frames = frames[:0]
+				total := 0
+				var lastFrom net.Addr
+				for i := 0; i < n; i++ {
+					if sizes[i] <= 1 {
+						if froms[i] != nil {
+							e.maybeStoreL3PeerAddr(froms[i])
+						}
+						continue
+					}
+					frames = append(frames, bufs[i][:sizes[i]])
+					total += sizes[i]
+					if froms[i] != nil {
+						lastFrom = froms[i]
+					}
+				}
+				if len(frames) == 0 {
+					continue
+				}
+				if err := e.l3TunDev.InjectWireBatch(frames); err == nil {
+					e.Stats.AddDownload(int64(total))
+					if lastFrom != nil {
+						e.maybeStoreL3PeerAddr(lastFrom)
+					}
+				}
+			}
+		}
 		buf := make([]byte, 65535)
 		for {
 			n, from, rErr := rawConn.ReadFrom(buf)

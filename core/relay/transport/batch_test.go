@@ -1,0 +1,189 @@
+//go:build linux
+
+package transport
+
+import (
+	"bytes"
+	"fmt"
+	"net"
+	"testing"
+	"time"
+)
+
+func listenBatchUDP(t *testing.T) (*batchUDPConn, *batchUDPConn) {
+	t.Helper()
+	srvUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		srvUDP.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srvUDP.Close(); cliUDP.Close() })
+	return newBatchUDPConn(srvUDP), newBatchUDPConn(cliUDP)
+}
+
+func TestBatchUDPReadWriteGSO(t *testing.T) {
+	srv, cli := listenBatchUDP(t)
+	_ = cli.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = srv.SetDeadline(time.Now().Add(3 * time.Second))
+
+	const count = 8
+	const size = 1200
+	payloads := make([][]byte, count)
+	for i := range payloads {
+		payloads[i] = bytes.Repeat([]byte{byte('A' + i)}, size)
+	}
+	if n, err := cli.WriteBatch(payloads, srv.LocalAddr()); err != nil || n != count {
+		t.Fatalf("WriteBatch equal: n=%d err=%v", n, err)
+	}
+	bufs := make([][]byte, 32)
+	for i := range bufs {
+		bufs[i] = make([]byte, 2048)
+	}
+	sizes := make([]int, 32)
+	froms := make([]net.Addr, 32)
+	got := 0
+	seen := make(map[byte]bool)
+	for got < count {
+		n, err := srv.ReadBatch(bufs, sizes, froms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			if sizes[i] != size {
+				t.Fatalf("size=%d want %d", sizes[i], size)
+			}
+			seen[bufs[i][0]] = true
+			got++
+		}
+	}
+	for i := range payloads {
+		if !seen[byte('A'+i)] {
+			t.Fatalf("missing payload %d", i)
+		}
+	}
+
+	// Mixed sizes contain a trailing short frame; exercise the sendmmsg path.
+	mixed := [][]byte{
+		bytes.Repeat([]byte("x"), 1000),
+		bytes.Repeat([]byte("y"), 1000),
+		bytes.Repeat([]byte("z"), 37),
+	}
+	if n, err := cli.WriteBatch(mixed, srv.LocalAddr()); err != nil || n != len(mixed) {
+		t.Fatalf("WriteBatch mixed: n=%d err=%v", n, err)
+	}
+	got = 0
+	for got < len(mixed) {
+		n, err := srv.ReadBatch(bufs[:len(mixed)], sizes[:len(mixed)], froms[:len(mixed)])
+		if err != nil {
+			t.Fatal(err)
+		}
+		got += n
+	}
+}
+
+func TestOpenBaseUDPEmptyHostUsesIPv4Batch(t *testing.T) {
+	srvPc, err := openBaseUDPPacketConn("", 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvPc.Close()
+	cliPc, err := openBaseUDPPacketConn("", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliPc.Close()
+	srv, ok := srvPc.(*batchUDPConn)
+	if !ok {
+		t.Fatalf("server carrier is %T, want *batchUDPConn", srvPc)
+	}
+	cli, ok := cliPc.(*batchUDPConn)
+	if !ok {
+		t.Fatalf("client carrier is %T, want *batchUDPConn", cliPc)
+	}
+	if !srv.ipv4 || !cli.ipv4 {
+		t.Fatalf("expected IPv4 batch sockets: srv=%v cli=%v local=%v/%v", srv.ipv4, cli.ipv4, srv.LocalAddr(), cli.LocalAddr())
+	}
+	_ = srv.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = cli.SetDeadline(time.Now().Add(2 * time.Second))
+	want := [][]byte{bytes.Repeat([]byte("a"), 100), bytes.Repeat([]byte("b"), 100)}
+	if n, err := cli.WriteBatch(want, srv.LocalAddr()); err != nil || n != 2 {
+		t.Fatalf("WriteBatch: n=%d err=%v", n, err)
+	}
+	bufs := [][]byte{make([]byte, 512), make([]byte, 512)}
+	sizes := make([]int, 2)
+	froms := make([]net.Addr, 2)
+	got := 0
+	for got < 2 {
+		n, err := srv.ReadBatch(bufs, sizes, froms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got += n
+	}
+	if froms[0] == nil || froms[0].(*net.UDPAddr).Port != cli.LocalAddr().(*net.UDPAddr).Port {
+		t.Fatalf("bad source addr %v want port %d", froms[0], cli.LocalAddr().(*net.UDPAddr).Port)
+	}
+}
+
+func TestFECPacketConnBatchRoundTrip(t *testing.T) {
+	srv, cli := listenBatchUDP(t)
+	_ = cli.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = srv.SetDeadline(time.Now().Add(3 * time.Second))
+	srvFecPc, err := NewFECPacketConnWithSecret(srv, 10, 2, "batch-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliFecPc, err := NewFECPacketConnWithSecret(cli, 10, 2, "batch-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvFec := srvFecPc.(*FECPacketConn)
+	cliFec := cliFecPc.(*FECPacketConn)
+
+	const total = 25
+	want := make(map[string]bool)
+	var batch [][]byte
+	for i := 0; i < total; i++ {
+		p := []byte(fmt.Sprintf("packet-%03d-%s", i, bytes.Repeat([]byte("q"), 800)))
+		want[string(p)] = true
+		batch = append(batch, p)
+	}
+	for start := 0; start < len(batch); start += 10 {
+		end := start + 10
+		if end > len(batch) {
+			end = len(batch)
+		}
+		if n, err := cliFec.WriteBatch(batch[start:end], srvFec.LocalAddr()); err != nil || n != end-start {
+			t.Fatalf("fec WriteBatch: n=%d err=%v", n, err)
+		}
+	}
+	bufs := make([][]byte, 32)
+	for i := range bufs {
+		bufs[i] = make([]byte, 4096)
+	}
+	sizes := make([]int, 32)
+	froms := make([]net.Addr, 32)
+	got := 0
+	deadline := time.Now().Add(3 * time.Second)
+	for got < total && time.Now().Before(deadline) {
+		n, err := srvFec.ReadBatch(bufs, sizes, froms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			k := string(bufs[i][:sizes[i]])
+			if !want[k] {
+				t.Fatalf("unexpected payload len=%d head=%q", len(k), k[:min(16, len(k))])
+			}
+			delete(want, k)
+			got++
+		}
+	}
+	if got != total || len(want) != 0 {
+		t.Fatalf("got %d/%d packets, missing=%d", got, total, len(want))
+	}
+}

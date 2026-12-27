@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+	wgtun "golang.zx2c4.com/wireguard/tun"
 )
 
 const (
@@ -24,6 +25,11 @@ const (
 	// without buffer overrun (matching WaterWall tun_linux_reader.c & BackPack tun_linux.go).
 	tunReadBuf     = 65535
 	defaultTxQueue = 4096
+
+	// Batched VNET_HDR TUN path (l3-udp).
+	batchTUNReadWidth = 32
+	virtioOffset      = 10 // virtio_net_hdr length
+	tunBatchSlot      = virtioOffset + 1<<16
 )
 
 type ifreqFlags struct {
@@ -47,9 +53,17 @@ type L3TUNDevice struct {
 	closed      atomic.Bool
 	closeOnce   sync.Once
 	txHook      atomic.Pointer[func([]byte) error]
+	txBatchHook atomic.Pointer[func([][]byte) error]
 	isKernelGRE bool
 	fouPort     int
 	sitDev      string
+
+	// Batch/VNET_HDR path (l3-udp): wireguard-go tun splits GRO/GSO packets on
+	// read and coalesces on write. Buffers are allocated lazily.
+	batchDev   wgtun.Device
+	writeStage []byte
+	writeBufs  [][]byte
+	writePkts  [][]byte
 }
 
 // OpenL3TUN creates and configures a Linux Layer-3 TUN interface (/dev/net/tun).
@@ -59,6 +73,17 @@ func OpenL3TUN(tunnelID int, role, password string, mtu int) (*L3TUNDevice, erro
 
 // OpenL3TUNWithSubnet creates and configures a Linux Layer-3 TUN interface (/dev/net/tun) with optional custom subnet.
 func OpenL3TUNWithSubnet(tunnelID int, role, password string, mtu int, customIface, customLocalCIDR, customPeerIP string) (*L3TUNDevice, error) {
+	return openL3TUNWithSubnet(tunnelID, role, password, mtu, customIface, customLocalCIDR, customPeerIP, false)
+}
+
+// OpenL3TUNWithSubnetBatch opens the same TUN but through wireguard-go's tun
+// package with IFF_VNET_HDR, enabling batched multi-packet read/write and
+// kernel GSO/GRO segmentation offload for the l3-udp fast path.
+func OpenL3TUNWithSubnetBatch(tunnelID int, role, password string, mtu int, customIface, customLocalCIDR, customPeerIP string) (*L3TUNDevice, error) {
+	return openL3TUNWithSubnet(tunnelID, role, password, mtu, customIface, customLocalCIDR, customPeerIP, true)
+}
+
+func openL3TUNWithSubnet(tunnelID int, role, password string, mtu int, customIface, customLocalCIDR, customPeerIP string, useBatch bool) (*L3TUNDevice, error) {
 	if os.Geteuid() != 0 {
 		return nil, errors.New("l3: creating TUN device requires root or CAP_NET_ADMIN")
 	}
@@ -81,6 +106,33 @@ func OpenL3TUNWithSubnet(tunnelID int, role, password string, mtu int, customIfa
 	if customLocalCIDR != "" && customPeerIP != "" {
 		localCIDR = customLocalCIDR
 		peerIP = customPeerIP
+	}
+
+	if useBatch {
+		wdev, wErr := wgtun.CreateTUN(ifaceName, mtu)
+		if wErr != nil {
+			return nil, fmt.Errorf("l3: create batch TUN %s: %w", ifaceName, wErr)
+		}
+		actualName := ifaceName
+		if n, nErr := wdev.Name(); nErr == nil && n != "" {
+			actualName = n
+		}
+		dev := &L3TUNDevice{
+			batchDev:    wdev,
+			name:        actualName,
+			localIP:     localCIDR,
+			peerIP:      peerIP,
+			mtu:         mtu,
+			mss:         mss,
+			aead:        aead,
+			reassembler: NewL3FragmentReassembler(),
+		}
+		if err := dev.configureKernelInterface(); err != nil {
+			_ = dev.Close()
+			return nil, err
+		}
+		go dev.readPumpLoop()
+		return dev, nil
 	}
 
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
@@ -159,11 +211,22 @@ func (d *L3TUNDevice) SetSender(fn func([]byte) error) {
 	d.txHook.Store(&fn)
 }
 
+// SetBatchSender sets the batch transmit function for the VNET_HDR fast path.
+func (d *L3TUNDevice) SetBatchSender(fn func([][]byte) error) {
+	d.txBatchHook.Store(&fn)
+}
+
+// BatchEnabled reports whether this device uses the batched VNET_HDR path.
+func (d *L3TUNDevice) BatchEnabled() bool { return d.batchDev != nil }
+
 // InjectWirePacket decrypts an incoming L3 GRE wire frame (or reassembles userspace fragments)
 // and writes the complete IP packet to the TUN device.
 func (d *L3TUNDevice) InjectWirePacket(wire []byte) error {
 	if d.closed.Load() {
 		return os.ErrClosed
+	}
+	if d.batchDev != nil {
+		return d.InjectWireBatch([][]byte{wire})
 	}
 	ipPkt, err := d.reassembler.ProcessFrame(d.aead, wire)
 	if err != nil {
@@ -176,7 +239,57 @@ func (d *L3TUNDevice) InjectWirePacket(wire []byte) error {
 	return err
 }
 
+// InjectWireBatch decrypts/reassembles a batch of L3 wire frames and hands all
+// resulting IP packets to the batch TUN device in one write (allowing the
+// kernel GRO path to coalesce consecutive TCP segments).
+func (d *L3TUNDevice) InjectWireBatch(wires [][]byte) error {
+	if d.closed.Load() {
+		return os.ErrClosed
+	}
+	if d.batchDev == nil {
+		for _, w := range wires {
+			_ = d.InjectWirePacket(w)
+		}
+		return nil
+	}
+	pkts := d.writePkts[:0]
+	for _, wire := range wires {
+		ipPkt, err := d.reassembler.ProcessFrame(d.aead, wire)
+		if err != nil || ipPkt == nil {
+			continue
+		}
+		pkts = append(pkts, ipPkt)
+	}
+	if len(pkts) == 0 {
+		d.writePkts = pkts[:0]
+		return nil
+	}
+	need := len(pkts) * tunBatchSlot
+	if cap(d.writeStage) < need {
+		d.writeStage = make([]byte, need)
+	}
+	d.writeBufs = d.writeBufs[:0]
+	for i, p := range pkts {
+		if virtioOffset+len(p) > tunBatchSlot {
+			continue
+		}
+		start := i * tunBatchSlot
+		copy(d.writeStage[start+virtioOffset:], p)
+		d.writeBufs = append(d.writeBufs, d.writeStage[start:start+virtioOffset+len(p):start+tunBatchSlot])
+	}
+	d.writePkts = pkts[:0]
+	if len(d.writeBufs) == 0 {
+		return nil
+	}
+	_, err := d.batchDev.Write(d.writeBufs, virtioOffset)
+	return err
+}
+
 func (d *L3TUNDevice) readPumpLoop() {
+	if d.batchDev != nil {
+		d.readPumpLoopBatch()
+		return
+	}
 	buf := make([]byte, tunReadBuf)
 	consecutiveErrs := 0
 	for !d.closed.Load() {
@@ -206,6 +319,55 @@ func (d *L3TUNDevice) readPumpLoop() {
 			for _, frame := range frames {
 				_ = (*hook)(frame)
 			}
+		}
+	}
+}
+
+func (d *L3TUNDevice) readPumpLoopBatch() {
+	bufs := make([][]byte, batchTUNReadWidth)
+	for i := range bufs {
+		bufs[i] = make([]byte, tunReadBuf)
+	}
+	sizes := make([]int, batchTUNReadWidth)
+	frames := make([][]byte, 0, batchTUNReadWidth*2)
+	consecutiveErrs := 0
+	for !d.closed.Load() {
+		n, err := d.batchDev.Read(bufs, sizes, 0)
+		if n > 0 {
+			consecutiveErrs = 0
+			frames = frames[:0]
+			for i := 0; i < n; i++ {
+				if sizes[i] < 20 {
+					continue
+				}
+				seq := d.txCounter.Add(1)
+				fs, sErr := SealL3GREFragments(d.aead, seq, bufs[i][:sizes[i]])
+				if sErr == nil {
+					frames = append(frames, fs...)
+				}
+			}
+			if len(frames) > 0 {
+				if bh := d.txBatchHook.Load(); bh != nil && *bh != nil {
+					_ = (*bh)(frames)
+				} else if hook := d.txHook.Load(); hook != nil && *hook != nil {
+					for _, f := range frames {
+						_ = (*hook)(f)
+					}
+				}
+			}
+		}
+		if err != nil {
+			if d.closed.Load() || errors.Is(err, os.ErrClosed) || errors.Is(err, unix.EBADFD) || errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EIO) {
+				return
+			}
+			if n > 0 {
+				continue // partial GSO split still delivered packets
+			}
+			consecutiveErrs++
+			if consecutiveErrs > 50 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	}
 }
@@ -305,7 +467,9 @@ func (d *L3TUNDevice) Close() error {
 			_ = exec.Command("iptables", "-w", "2", "-t", "filter", "-D", "FORWARD", "-o", d.name, "-j", "ACCEPT").Run()
 		}
 		_ = exec.Command("ip", "link", "set", "dev", d.name, "down").Run()
-		if d.file != nil {
+		if d.batchDev != nil {
+			err = d.batchDev.Close()
+		} else if d.file != nil {
 			err = d.file.Close()
 		}
 		if d.sitDev != "" {
