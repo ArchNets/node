@@ -834,10 +834,11 @@ func (e *Engine) startL3RawPump() error {
 	if dataShards > 0 && parityShards > 0 {
 		var fecConn net.PacketConn
 		var fErr error
-		// Shared FEC block stream across all striped carriers: parity is computed
-		// over every 10 data packets globally (not per lane), so sparse gaming
-		// flows still get parity as soon as a shared block fills.
-		fecConn, fErr = transport.NewFECPacketConnWithSecret(rawConn, dataShards, parityShards, e.cfg.Password)
+		if isMultiUDP {
+			fecConn, fErr = transport.NewMultiFECPacketConn(rawConn, dataShards, parityShards, e.cfg.Password)
+		} else {
+			fecConn, fErr = transport.NewFECPacketConnWithSecret(rawConn, dataShards, parityShards, e.cfg.Password)
+		}
 		if fErr == nil {
 			rawConn = fecConn
 			e.logger.WithFields(log.Fields{
