@@ -137,6 +137,12 @@ var (
 		"l3-tcp", "l3-udp", "l3-quic", "l3-pck", "l3-xdi", "l3-enet",
 		"l3-bip", "l3-ipip", "l3-gre", "l3-fou-gre", "l3-6to4", "l3-6to4-gre", "l3-dtls", "l3-quic-v1", "l3-rudp-fec", "l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp", "spoof",
 	}
+	// UDP-only benchmark transports (never include ICMP xdi / raw-IP spoof candidates).
+	udpBenchmarkTransports = []string{
+		"l3-udp", "l3-rudp-fec", "l3-dtls", "l3-quic-v1", "l3-enet", "l3-quic", "l3-pck",
+		"l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp",
+		"kcp", "pck", "enet", "quic-reverse", "l3-tcp",
+	}
 	allRouteBenchmarkTransports = []struct {
 		direction string
 		transport string
@@ -308,6 +314,11 @@ func BuildBenchmarkCandidates(cmd *panel.ScanCommand, baseCfg *panel.RelayTunnel
 			candidates = append(candidates, buildTransportCandidate(i+1, "direct", tr, baseSNI))
 		}
 
+	case "udp":
+		for i, tr := range udpBenchmarkTransports {
+			candidates = append(candidates, buildTransportCandidate(i+1, "reverse", tr, baseSNI))
+		}
+
 	case "matrix":
 		var snis []telemetry.SNIPreset
 		if cmd != nil && len(cmd.CustomSNIs) > 0 {
@@ -413,6 +424,28 @@ func BuildBenchmarkCandidates(cmd *panel.ScanCommand, baseCfg *panel.RelayTunnel
 }
 
 // ComputeBenchmarkScore computes a composite performance score from throughput, RTT, and packet loss.
+// applySandboxRelayOverrides copies tunnel-wide carrier tuning (FEC shards, L3/KCP MTU, preset,
+// TCP no-delay) into benchmark sandbox engines so transport comparisons match production settings.
+func applySandboxRelayOverrides(cfg *relay.Config, rc *panel.RelayTunnelConfig) {
+	if cfg == nil || rc == nil {
+		return
+	}
+	cfg.KCPDataShards = rc.KCPDataShards
+	cfg.KCPParityShards = rc.KCPParityShards
+	if rc.KCPMTU > 0 {
+		cfg.KCPMTU = rc.KCPMTU
+	}
+	if rc.L3MTU > 0 {
+		cfg.L3MTU = rc.L3MTU
+	}
+	if rc.Preset != "" {
+		cfg.Preset = rc.Preset
+	}
+	if rc.TCPNoDelay != nil {
+		cfg.TCPNoDelay = rc.TCPNoDelay
+	}
+}
+
 func ComputeBenchmarkScore(uploadBps, downloadBps int64, latencyMs, packetLoss int) float64 {
 	upMbps := float64(uploadBps) * 8.0 / 1_000_000.0
 	downMbps := float64(downloadBps) * 8.0 / 1_000_000.0
@@ -862,6 +895,7 @@ func (c *TunnelController) evaluateCandidate(
 	// (critical for raw IP / ICMP transports where raw sockets intercept host packets).
 	var sample *telemetry.BandwidthSample
 	var sandboxEngine *relay.Engine
+	var sandboxCfg relay.Config
 	isCurrentOrActive := targetExitIP == "" && (strings.Contains(cand.MethodLabel, "(Active Config)") ||
 		(t.RelayConfig != nil && cand.Transport == t.RelayConfig.Transport && (cand.Direction == "" || cand.Direction == t.RelayConfig.Direction)))
 
@@ -879,7 +913,7 @@ func (c *TunnelController) evaluateCandidate(
 		}
 	}
 
-	sandboxEngine = relay.NewEngine(relay.Config{
+	sandboxCfg = relay.Config{
 		TunnelID:           t.Id*1000 + cand.Index,
 		Role:               "entry",
 		Direction:          direction,
@@ -900,7 +934,9 @@ func (c *TunnelController) evaluateCandidate(
 		SpoofInterface:     spoofInterface,
 		SpoofProfile:       spoofProfile,
 		Logger:             c.logger,
-	})
+	}
+	applySandboxRelayOverrides(&sandboxCfg, t.RelayConfig)
+	sandboxEngine = relay.NewEngine(sandboxCfg)
 
 	if err := sandboxEngine.Start(); err == nil {
 		if requestExitCandidate != nil {
@@ -1255,7 +1291,7 @@ func (c *TunnelController) startSingleExitCandidate(t panel.TunnelInfo, cand Ben
 		}
 	}
 
-	eng := relay.NewEngine(relay.Config{
+	exitCfg := relay.Config{
 		TunnelID:           t.Id*1000 + cand.Index,
 		Role:               "exit",
 		Direction:          candDirection,
@@ -1276,7 +1312,9 @@ func (c *TunnelController) startSingleExitCandidate(t panel.TunnelInfo, cand Ben
 		SpoofInterface:     spoofInterface,
 		SpoofProfile:       spoofProfile,
 		Logger:             c.logger,
-	})
+	}
+	applySandboxRelayOverrides(&exitCfg, t.RelayConfig)
+	eng := relay.NewEngine(exitCfg)
 	if err := eng.Start(); err != nil {
 		c.logger.WithFields(log.Fields{"idx": cand.Index, "transport": cand.Transport, "err": err}).Warn("[Benchmark] Exit sandbox engine failed to start")
 		return nil
