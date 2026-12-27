@@ -568,125 +568,125 @@ func discoverLocalIPv4For(dst net.IP) net.IP {
 // ListenXDICarrier starts an XDI (ICMP Echo) listener. If the process has CAP_NET_RAW / root,
 // it binds a raw "ip4:icmp" socket with direction-tag filtering and iptables echo guard.
 func ListenXDICarrier(addr, password string, port int, settings ...KCPSettings) (*UDPCarrierListener, *net.UDPConn, error) {
- s := DefaultKCPSettings(true)
- if len(settings) > 0 {
-  s = settings[0]
- }
- if s.MTU > 1230 {
-  s.MTU = 1230 // Account for 28B IPv4+ICMP + 5B XDI metadata
- }
- host, _, err := net.SplitHostPort(addr)
- if err != nil || host == "" {
-  host = "0.0.0.0"
- }
- tag := deriveScopedTag(password, 1, port)
- if os.Geteuid() == 0 && host != "127.0.0.1" {
-  if rawConn, rErr := openBestRawConn(1, "ip4:icmp", host, "", 0); rErr == nil {
-   ident := uint16(port & 0xFFFF)
-   wrapped := &icmpPacketConn{
-    PacketConn: rawConn,
-    isServer:   true,
-    ident:      ident,
-    peerPort:   ident,
-    tag:        tag,
-    rules:      [][]string{installXDIEchoGuard(tag), installXDIAcceptRule(tag, true)},
-   }
-   return newPacketCarrierListenerWithSettings(wrapped, password, s), nil, nil
-  }
- }
- return ListenUDPCarrierWithSettings(addr, password, s)
+	s := DefaultKCPSettings(true)
+	if len(settings) > 0 {
+		s = settings[0]
+	}
+	if s.MTU > 1230 {
+		s.MTU = 1230 // Account for 28B IPv4+ICMP + 5B XDI metadata
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		host = "0.0.0.0"
+	}
+	tag := deriveScopedTag(password, 1, port)
+	if os.Geteuid() == 0 && host != "127.0.0.1" {
+		if rawConn, rErr := openBestRawConn(1, "ip4:icmp", host, "", 0); rErr == nil {
+			ident := uint16(port & 0xFFFF)
+			wrapped := &icmpPacketConn{
+				PacketConn: rawConn,
+				isServer:   true,
+				ident:      ident,
+				peerPort:   ident,
+				tag:        tag,
+				rules:      [][]string{installXDIEchoGuard(tag), installXDIAcceptRule(tag, true)},
+			}
+			return newPacketCarrierListenerWithSettings(wrapped, password, s), nil, nil
+		}
+	}
+	return ListenUDPCarrierWithSettings(addr, password, s)
 }
 
 // DialXDICarrier dials an XDI (ICMP Echo) session to addr.
 func DialXDICarrier(ctx context.Context, addr, password string, port int, settings ...KCPSettings) (net.Conn, error) {
- s := DefaultKCPSettings(true)
- if len(settings) > 0 {
-  s = settings[0]
- }
- if s.MTU > 1230 {
-  s.MTU = 1230
- }
- host, _, err := net.SplitHostPort(addr)
- if err != nil {
-  host = addr
- }
- tag := deriveScopedTag(password, 1, port)
- if os.Geteuid() == 0 && host != "127.0.0.1" {
-  if rawConn, rErr := openBestRawConn(1, "ip4:icmp", "0.0.0.0", "", 0); rErr == nil {
-   ident := nextXDIClientIdent(port)
-   wrapped := &icmpPacketConn{
-    PacketConn: rawConn,
-    isServer:   false,
-    ident:      ident,
-    peerPort:   uint16(port & 0xFFFF),
-    tag:        tag,
-    rules:      [][]string{installXDIAcceptRule(tag, false)},
-   }
-   targetAddr := &net.UDPAddr{IP: net.ParseIP(host), Port: port}
-   return dialPacketCarrierWithSettings(ctx, wrapped, targetAddr, password, s)
-  }
- }
- return DialUDPCarrierWithSettings(ctx, addr, password, s)
+	s := DefaultKCPSettings(true)
+	if len(settings) > 0 {
+		s = settings[0]
+	}
+	if s.MTU > 1230 {
+		s.MTU = 1230
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	tag := deriveScopedTag(password, 1, port)
+	if os.Geteuid() == 0 && host != "127.0.0.1" {
+		if rawConn, rErr := openBestRawConn(1, "ip4:icmp", "0.0.0.0", "", 0); rErr == nil {
+			ident := nextXDIClientIdent(port)
+			wrapped := &icmpPacketConn{
+				PacketConn: rawConn,
+				isServer:   false,
+				ident:      ident,
+				peerPort:   uint16(port & 0xFFFF),
+				tag:        tag,
+				rules:      [][]string{installXDIAcceptRule(tag, false)},
+			}
+			targetAddr := &net.UDPAddr{IP: net.ParseIP(host), Port: port}
+			return dialPacketCarrierWithSettings(ctx, wrapped, targetAddr, password, s)
+		}
+	}
+	return DialUDPCarrierWithSettings(ctx, addr, password, s)
 }
 
 // ListenPCKCarrier starts a PCK (Stateless Raw TCP Packet + KCP/FEC) carrier listener.
 func ListenPCKCarrier(addr, password string, port int, settings ...KCPSettings) (*UDPCarrierListener, *net.UDPConn, error) {
- s := DefaultKCPSettings(true)
- if len(settings) > 0 {
-  s = settings[0]
- }
- if s.MTU > 1200 {
-  s.MTU = 1200 // Account for 52B IPv4+TCP+TSopt + 4B PCK tag
- }
- host, portStr, err := net.SplitHostPort(addr)
- if err != nil || host == "" {
-  host = "0.0.0.0"
- }
- pNum, pErr := strconv.ParseUint(portStr, 10, 16)
- if port <= 0 && pErr == nil {
-  port = int(pNum)
- }
- tag := deriveScopedTag(password, 6, port)
- if os.Geteuid() == 0 && port > 0 && port <= 65535 && host != "127.0.0.1" {
-  p16 := uint16(port)
-  if rawConn, rErr := openBestRawConn(6, "ip4:tcp", host, "", p16); rErr == nil {
-   wrapped := newPCKPacketConn(rawConn, true, p16, 0, tag)
-   return newPacketCarrierListenerWithSettings(wrapped, password, s), nil, nil
-  }
- }
- return ListenUDPCarrierWithSettings(addr, password, s)
+	s := DefaultKCPSettings(true)
+	if len(settings) > 0 {
+		s = settings[0]
+	}
+	if s.MTU > 1200 {
+		s.MTU = 1200 // Account for 52B IPv4+TCP+TSopt + 4B PCK tag
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		host = "0.0.0.0"
+	}
+	pNum, pErr := strconv.ParseUint(portStr, 10, 16)
+	if port <= 0 && pErr == nil {
+		port = int(pNum)
+	}
+	tag := deriveScopedTag(password, 6, port)
+	if os.Geteuid() == 0 && port > 0 && port <= 65535 && host != "127.0.0.1" {
+		p16 := uint16(port)
+		if rawConn, rErr := openBestRawConn(6, "ip4:tcp", host, "", p16); rErr == nil {
+			wrapped := newPCKPacketConn(rawConn, true, p16, 0, tag)
+			return newPacketCarrierListenerWithSettings(wrapped, password, s), nil, nil
+		}
+	}
+	return ListenUDPCarrierWithSettings(addr, password, s)
 }
 
 // DialPCKCarrier dials a PCK (Stateless Raw TCP Packet + KCP/FEC) carrier session.
 func DialPCKCarrier(ctx context.Context, addr, password string, port int, settings ...KCPSettings) (net.Conn, error) {
- s := DefaultKCPSettings(true)
- if len(settings) > 0 {
-  s = settings[0]
- }
- if s.MTU > 1200 {
-  s.MTU = 1200
- }
- host, portStr, err := net.SplitHostPort(addr)
- if err != nil {
-  host = addr
- }
- pNum, pErr := strconv.ParseUint(portStr, 10, 16)
- if port <= 0 && pErr == nil {
-  port = int(pNum)
- }
- tag := deriveScopedTag(password, 6, port)
- if os.Geteuid() == 0 && port > 0 && port <= 65535 && host != "127.0.0.1" {
-  p16 := uint16(port)
-  var rnd [2]byte
-  _, _ = rand.Read(rnd[:])
-  localPort := uint16(20000 + (int(rnd[0])<<8|int(rnd[1]))%25000)
-  if rawConn, rErr := openBestRawConn(6, "ip4:tcp", "0.0.0.0", "", localPort); rErr == nil {
-   wrapped := newPCKPacketConn(rawConn, false, localPort, p16, tag)
-   targetAddr := &net.UDPAddr{IP: net.ParseIP(host), Port: port}
-   return dialPacketCarrierWithSettings(ctx, wrapped, targetAddr, password, s)
-  }
- }
- return DialUDPCarrierWithSettings(ctx, addr, password, s)
+	s := DefaultKCPSettings(true)
+	if len(settings) > 0 {
+		s = settings[0]
+	}
+	if s.MTU > 1200 {
+		s.MTU = 1200
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	pNum, pErr := strconv.ParseUint(portStr, 10, 16)
+	if port <= 0 && pErr == nil {
+		port = int(pNum)
+	}
+	tag := deriveScopedTag(password, 6, port)
+	if os.Geteuid() == 0 && port > 0 && port <= 65535 && host != "127.0.0.1" {
+		p16 := uint16(port)
+		var rnd [2]byte
+		_, _ = rand.Read(rnd[:])
+		localPort := uint16(20000 + (int(rnd[0])<<8|int(rnd[1]))%25000)
+		if rawConn, rErr := openBestRawConn(6, "ip4:tcp", "0.0.0.0", "", localPort); rErr == nil {
+			wrapped := newPCKPacketConn(rawConn, false, localPort, p16, tag)
+			targetAddr := &net.UDPAddr{IP: net.ParseIP(host), Port: port}
+			return dialPacketCarrierWithSettings(ctx, wrapped, targetAddr, password, s)
+		}
+	}
+	return DialUDPCarrierWithSettings(ctx, addr, password, s)
 }
 
 // newRawProtoPacketConn wraps an IPv4 raw packet connection (for Protocol 58 BIP or Protocol 4 IPIP).
@@ -982,11 +982,11 @@ type SpoofOptions struct {
 
 type spoofPacketConn struct {
 	net.PacketConn
-	opts       SpoofOptions
-	isServer   bool
-	srcCursor  atomic.Uint64
-	tag        [4]byte
-	closeOnce  sync.Once
+	opts      SpoofOptions
+	isServer  bool
+	srcCursor atomic.Uint64
+	tag       [4]byte
+	closeOnce sync.Once
 }
 
 func newSpoofPacketConn(pc net.PacketConn, opts SpoofOptions, isServer bool, tag [4]byte) *spoofPacketConn {
@@ -1055,7 +1055,7 @@ func (c *spoofPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	// 2. Fake TLS 1.2 ApplicationData record header
 	if c.opts.FakeTLS && (c.opts.Profile == "tcp" || c.opts.Uplink == "tcp" || c.opts.Downlink == "tcp") {
 		fake := make([]byte, 5+len(data))
-		fake[0] = 0x17             // ApplicationData
+		fake[0] = 0x17                // ApplicationData
 		fake[1], fake[2] = 0x03, 0x03 // TLS 1.2
 		binary.BigEndian.PutUint16(fake[3:5], uint16(len(data)))
 		copy(fake[5:], data)
@@ -1329,6 +1329,20 @@ func OpenL3RawCarrier(transportName, bindHost, password string, port int, isServ
 	port16 := uint16(port)
 
 	switch strings.ToLower(strings.TrimSpace(transportName)) {
+	case "l3-turn":
+		base, err := openBaseUDPPacketConn(bindHost, port, isServer)
+		if err != nil {
+			return nil, err
+		}
+		return NewTURNPacketConn(base, isServer), nil
+
+	case "l3-rustdesk":
+		base, err := openBaseUDPPacketConn(bindHost, port, isServer)
+		if err != nil {
+			return nil, err
+		}
+		return NewRustDeskPacketConn(base, password, isServer), nil
+
 	case "l3-bip":
 		tag := deriveScopedTag(password, 58, port)
 		rawConn, err := openBestRawConn(58, "ip4:58", bindHost, "", 0)

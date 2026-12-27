@@ -58,6 +58,8 @@ var transportCatalog = []TransportSpec{
 	{ID: "l3-ntp", Label: "L3 TUN • NTPv4 Server Lookalike", IsPacket: true, IsMux: true, IsL3: true},
 	{ID: "l3-openvpn-dco", Label: "L3 TUN • OpenVPN DCO Lookalike", IsPacket: true, IsMux: true, IsL3: true},
 	{ID: "l3-srtp", Label: "L3 TUN • SRTP Media Stream", IsPacket: true, IsMux: true, IsL3: true},
+	{ID: "l3-turn", Label: "L3 TUN • TURN/STUN Media Lookalike", IsPacket: true, IsMux: true, IsL3: true},
+	{ID: "l3-rustdesk", Label: "L3 TUN • RustDesk Rendezvous Lookalike", IsPacket: true, IsMux: true, IsL3: true},
 	{ID: "l3-tcp", Label: "L3 TUN • Reliable TCP Stream", IsL3: true, DefaultHalfDuplex: true},
 	{ID: "spoof", Label: "IP Spoofing Carrier", IsPacket: true, IsMux: true, IsL3: true},
 }

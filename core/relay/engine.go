@@ -742,7 +742,7 @@ func (e *Engine) startEntry() error {
 // fast path. Stream/pool transports and ICMP/raw-IP carriers are excluded.
 func isBatchedL3UDPTransport(tr string) bool {
 	switch tr {
-	case "l3-udp", "l3-dtls", "l3-quic-v1", "l3-enet", "l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp":
+	case "l3-udp", "l3-dtls", "l3-quic-v1", "l3-enet", "l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp", "l3-turn", "l3-rustdesk":
 		return true
 	}
 	return false

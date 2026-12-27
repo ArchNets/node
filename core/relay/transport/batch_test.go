@@ -191,6 +191,54 @@ func TestDirectTUNUDPWrapperBatches(t *testing.T) {
 	}
 }
 
+func TestCreativeProfilesBatchRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mk   func(net.PacketConn, bool) net.PacketConn
+	}{
+		{"l3-turn", func(pc net.PacketConn, s bool) net.PacketConn { return NewTURNPacketConn(pc, s) }},
+		{"l3-rustdesk", func(pc net.PacketConn, s bool) net.PacketConn { return NewRustDeskPacketConn(pc, "pw", s) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srvBase, cliBase := listenBatchUDP(t)
+			_ = srvBase.SetDeadline(time.Now().Add(2 * time.Second))
+			_ = cliBase.SetDeadline(time.Now().Add(2 * time.Second))
+			srv := tc.mk(srvBase, true)
+			cli := tc.mk(cliBase, false)
+			srvB, ok1 := srv.(PacketBatchConn)
+			cliB, ok2 := cli.(PacketBatchConn)
+			if !ok1 || !ok2 {
+				t.Fatalf("missing PacketBatchConn: srv=%v cli=%v", ok1, ok2)
+			}
+			want := [][]byte{bytes.Repeat([]byte("u"), 700), bytes.Repeat([]byte("v"), 85), bytes.Repeat([]byte("w"), 9)}
+			if n, err := cliB.WriteBatch(want, srv.LocalAddr()); err != nil || n != len(want) {
+				t.Fatalf("WriteBatch: n=%d err=%v", n, err)
+			}
+			bufs := [][]byte{make([]byte, 2048), make([]byte, 2048), make([]byte, 2048)}
+			sizes := make([]int, 3)
+			froms := make([]net.Addr, 3)
+			got := 0
+			seen := map[byte]bool{}
+			for got < 3 {
+				n, err := srvB.ReadBatch(bufs, sizes, froms)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < n; i++ {
+					if sizes[i] != 700 && sizes[i] != 85 && sizes[i] != 9 {
+						t.Fatalf("size=%d", sizes[i])
+					}
+					seen[bufs[i][0]] = true
+					got++
+				}
+			}
+			if !seen['u'] || !seen['v'] || !seen['w'] {
+				t.Fatalf("missing payloads: %v", seen)
+			}
+		})
+	}
+}
+
 func TestFECPacketConnBatchRoundTrip(t *testing.T) {
 	srv, cli := listenBatchUDP(t)
 	_ = cli.SetDeadline(time.Now().Add(3 * time.Second))
