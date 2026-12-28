@@ -174,9 +174,14 @@ func StartL3DirectUDPForwarder(
 	gamingMode bool,
 	ruleOpt ...*ForwarderRule,
 ) {
+	// Always enlarge the shared listener's socket buffers. WireGuard/OpenVPN clients
+	// burst GSO-segmented datagrams and the default Linux rcvbuf (~208 KiB, only
+	// ~100-150 packets) overflows during those bursts, dropping outer tunnel packets.
+	// This listener also carries every client's downlink via WriteToUDP, so the send
+	// buffer needs the same headroom. Keep the stream forwarder and carriers consistent.
+	_ = udpConn.SetReadBuffer(8 * 1024 * 1024)
+	_ = udpConn.SetWriteBuffer(8 * 1024 * 1024)
 	if gamingMode {
-		_ = udpConn.SetReadBuffer(8 * 1024 * 1024)
-		_ = udpConn.SetWriteBuffer(8 * 1024 * 1024)
 		transport.SetSocketQoS(udpConn)
 	}
 
