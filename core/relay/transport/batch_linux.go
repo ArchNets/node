@@ -13,17 +13,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// PacketBatchConn is an optional capability of a datagram carrier: moving many
-// datagrams in one syscall. Receivers use recvmmsg (which blocks exactly like a
-// single read until the first datagram, then takes whatever else arrived) and
-// senders use sendmmsg or UDP_SEGMENT (GSO) when a batch of equal-sized frames
-// is ready. Callers fall back to one-by-one operations when a carrier does not
-// implement this interface.
-type PacketBatchConn interface {
-	ReadBatch(bufs [][]byte, sizes []int, froms []net.Addr) (int, error)
-	WriteBatch(bufs [][]byte, to net.Addr) (int, error)
-}
-
 const udpSegmentCmsg = 103 // UDP_SEGMENT (Linux 4.18+)
 const maxGSOSegments = 32
 
@@ -177,7 +166,14 @@ func buildCmsgUDPGSO(dst []byte, segSize int) []byte {
 	h := (*unix.Cmsghdr)(unsafe.Pointer(&dst[0]))
 	h.Level = unix.IPPROTO_UDP
 	h.Type = udpSegmentCmsg
-	h.Len = uint64(unix.CmsgLen(2))
+	// cmsg_len is size_t: uint64 on 64-bit Linux, uint32 on 32-bit Linux
+	// (386/arm/mips/...). Assign through the matching width so 32-bit targets
+	// compile and do not overwrite the Level field.
+	if unsafe.Sizeof(h.Len) == 8 {
+		*(*uint64)(unsafe.Pointer(&h.Len)) = uint64(unix.CmsgLen(2))
+	} else {
+		*(*uint32)(unsafe.Pointer(&h.Len)) = uint32(unix.CmsgLen(2))
+	}
 	off := unix.CmsgLen(0)
 	*(*uint16)(unsafe.Pointer(&dst[off])) = uint16(segSize)
 	return dst
