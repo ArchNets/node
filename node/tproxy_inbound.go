@@ -56,7 +56,9 @@ func addTProxyInbound(xrayCore *vCore.XrayCore, tag string, tproxyPort int) (int
 			"followRedirect": true
 		},
 		"sniffing": {
-			"enabled": false
+			"enabled": true,
+			"destOverride": ["tls", "http"],
+			"routeOnly": true
 		},
 		"streamSettings": {
 			"sockopt": {

@@ -270,21 +270,35 @@ func (c *XrayCore) testWireguardConnection(ctx context.Context, tag string) erro
 		Timeout:   8 * time.Second,
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://cp.cloudflare.com/generate_204", nil)
-	if err != nil {
-		return err
+	// Cloudflare WARP egress is challenged with HTTP 403 on cp.cloudflare.com,
+	// so a single Cloudflare probe falsely marks healthy WARP outbounds as dead
+	// and triggers periodic outbound rebuilds. Try neutral connectivity checks
+	// and treat any 200/204 as healthy.
+	probeURLs := []string{
+		"http://connectivitycheck.gstatic.com/generate_204",
+		"http://www.google.com/generate_204",
+		"http://cp.cloudflare.com/generate_204",
 	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
+	var lastErr error = fmt.Errorf("no WireGuard probe URLs configured")
+	for _, probeURL := range probeURLs {
+		req, err := http.NewRequestWithContext(ctx, "GET", probeURL, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		status := resp.StatusCode
+		resp.Body.Close()
+		if status == 204 || status == 200 {
+			return nil
+		}
+		lastErr = fmt.Errorf("unexpected status code: %d (probe %s)", status, probeURL)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 204 && resp.StatusCode != 200 {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-	}
-	return nil
+	return lastErr
 }
 
 // What changed: Made WireguardWatchdog non-blocking by taking a snapshot under wgMutex and spawning probe routines.
