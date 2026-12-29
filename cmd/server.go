@@ -112,6 +112,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		_ = tunnelCtrl.Close()
 		return
 	}
+	panel.MarkAppliedOutboundHash()
 	log.Infof("started %d nodes", serverconfig.Data.Total)
 
 	var nodesMu sync.RWMutex
@@ -126,6 +127,36 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			return 0, fmt.Errorf("nodes not running")
 		}
 		return curNode.RunServiceProbeNow(serviceKey)
+	})
+	terminalCtrl.SetOutboundTestHandler(func(_ context.Context, outboundTag string, testURL string) terminal.OutboundTestResult {
+		nodesMu.RLock()
+		curNode := nodes
+		nodesMu.RUnlock()
+		if curNode == nil {
+			return terminal.OutboundTestResult{Status: "failed", Error: "nodes not running"}
+		}
+		o := curNode.TestOutboundNow(outboundTag, testURL)
+		return terminal.OutboundTestResult{
+			Status:    o.Status,
+			HTTPCode:  o.HTTPCode,
+			ConnectMs: o.ConnectMs,
+			TTFBMs:    o.TTFBMs,
+			TotalMs:   o.TotalMs,
+			ExitIP:    o.ExitIP,
+			Error:     o.Error,
+		}
+	})
+	terminalCtrl.SetOutboundDraftTestHandler(func(_ context.Context, outboundJSON string, testURL string) terminal.OutboundTestResult {
+		o := core.RunOutboundDraftTest(context.Background(), outboundJSON, testURL)
+		return terminal.OutboundTestResult{
+			Status:    o.Status,
+			HTTPCode:  o.HTTPCode,
+			ConnectMs: o.ConnectMs,
+			TTFBMs:    o.TTFBMs,
+			TotalMs:   o.TotalMs,
+			ExitIP:    o.ExitIP,
+			Error:     o.Error,
+		}
 	})
 	terminalCtrl.Start()
 	if watch {
@@ -257,6 +288,7 @@ func reload(config string, nodes **node.Node, xcore **core.XrayCore, tunnelCtrl 
 		return nodesStartErr
 	}
 
+	panel.MarkAppliedOutboundHash()
 	*nodes = newNodes
 	*xcore = newCore
 	*tunnelCtrl = newTunnelCtrl

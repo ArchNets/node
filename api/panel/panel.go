@@ -15,14 +15,14 @@ import (
 )
 
 type ClientV1 struct {
-	Client    *resty.Client
-	APIHost   string
-	SecretKey string
-	NodeType  string
-	NodeId    int
-	userEtags map[string]string
-	userMu    sync.RWMutex
-	userLists map[string]*UserListBody
+	Client        *resty.Client
+	APIHost       string
+	SecretKey     string
+	NodeType      string
+	NodeId        int
+	userEtags     map[string]string
+	userMu        sync.RWMutex
+	userLists     map[string]*UserListBody
 	AliveMap      *AliveMap
 	lastLatencyMs int
 }
@@ -34,6 +34,41 @@ type ClientV2 struct {
 	ServerId         int
 	ServerConfigEtag string
 	responseBodyHash string
+}
+
+// appliedOutboundHashState tracks the hash of the outbound payload the node has
+// actually applied. GetServerConfig stores a pending hash; the server command
+// promotes it once the node has started with the fetched config.
+type appliedOutboundHashState struct {
+	mu      sync.RWMutex
+	pending string
+	applied string
+}
+
+var appliedOutboundHash = &appliedOutboundHashState{}
+
+func setPendingAppliedOutboundHash(hash string) {
+	appliedOutboundHash.mu.Lock()
+	appliedOutboundHash.pending = hash
+	appliedOutboundHash.mu.Unlock()
+}
+
+// MarkAppliedOutboundHash promotes the last fetched outbound payload hash to the
+// applied hash. Call after the node (re)starts with a fetched config.
+func MarkAppliedOutboundHash() {
+	appliedOutboundHash.mu.Lock()
+	if appliedOutboundHash.pending != "" {
+		appliedOutboundHash.applied = appliedOutboundHash.pending
+	}
+	appliedOutboundHash.mu.Unlock()
+}
+
+// AppliedOutboundHash returns the hash of the outbound payload the node has
+// currently applied.
+func AppliedOutboundHash() string {
+	appliedOutboundHash.mu.RLock()
+	defer appliedOutboundHash.mu.RUnlock()
+	return appliedOutboundHash.applied
 }
 
 func NewClientV1(c *conf.NodeApiConfig) (*ClientV1, error) {

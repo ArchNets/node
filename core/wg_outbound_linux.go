@@ -28,16 +28,17 @@ const (
 
 // KernelWGHandle tracks a native Linux kernel WireGuard outbound interface and its policy routing rules.
 type KernelWGHandle struct {
-	mu       sync.Mutex
-	Iface    string
-	Mark     int
-	Table    int
-	Priority int
-	HasV4    bool
-	HasV6    bool
-	PeerKey  wgtypes.Key
-	PSK      *wgtypes.Key
-	closed   bool
+	mu             sync.Mutex
+	Iface          string
+	Mark           int
+	Table          int
+	Priority       int
+	HasV4          bool
+	HasV6          bool
+	PeerKey        wgtypes.Key
+	PSK            *wgtypes.Key
+	DomainStrategy string
+	closed         bool
 }
 
 func runIP(args ...string) error {
@@ -90,7 +91,7 @@ func (h *KernelWGHandle) UpdateEndpoint(endpoint string) error {
 	if h.closed {
 		return fmt.Errorf("kernel wireguard handle closed")
 	}
-	udpAddr, err := resolveWireguardUDPAddr(endpoint)
+	udpAddr, err := resolveWireguardUDPAddr(endpoint, h.DomainStrategy)
 	if err != nil {
 		return err
 	}
@@ -119,7 +120,7 @@ func (h *KernelWGHandle) UpdateEndpoint(endpoint string) error {
 	})
 }
 
-func resolveWireguardUDPAddr(endpoint string) (*net.UDPAddr, error) {
+func resolveWireguardUDPAddr(endpoint string, strategy string) (*net.UDPAddr, error) {
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(endpoint))
 	if err != nil {
 		return nil, fmt.Errorf("invalid endpoint %q: %w", endpoint, err)
@@ -135,15 +136,9 @@ func resolveWireguardUDPAddr(endpoint string) (*net.UDPAddr, error) {
 	if err != nil || len(ips) == 0 {
 		return nil, fmt.Errorf("resolve endpoint %q: %w", host, err)
 	}
-	var chosen net.IP
-	for _, ip := range ips {
-		if ip.To4() != nil {
-			chosen = ip
-			break
-		}
-	}
+	chosen := selectWireguardEndpointIP(ips, strategy)
 	if chosen == nil {
-		chosen = ips[0]
+		return nil, fmt.Errorf("resolve endpoint %q: no address matches domain_strategy %q", host, strategy)
 	}
 	return &net.UDPAddr{IP: chosen, Port: port}, nil
 }
@@ -183,9 +178,9 @@ func buildKernelFreedomOutbound(tag string, mark int, domainStrategy string, has
 		Settings: &rawMsg,
 		StreamSetting: &coreConf.StreamConfig{
 			SocketSettings: &coreConf.SocketConfig{
-				Mark:          int32(mark),
+				Mark:           int32(mark),
 				DomainStrategy: ds,
-				TCPCongestion: "bbr",
+				TCPCongestion:  "bbr",
 			},
 		},
 	}
@@ -219,7 +214,7 @@ func tryBuildKernelWireguardOutbound(idx int, outbounditem panel.Outbound, endpo
 		}
 		pskPtr = &psk
 	}
-	udpEndpoint, err := resolveWireguardUDPAddr(endpoint)
+	udpEndpoint, err := resolveWireguardUDPAddr(endpoint, outbounditem.DomainStrategy)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -242,12 +237,13 @@ func tryBuildKernelWireguardOutbound(idx int, outbounditem panel.Outbound, endpo
 		return nil, nil, err
 	}
 	handle := &KernelWGHandle{
-		Iface:    iface,
-		Mark:     mark,
-		Table:    table,
-		Priority: priority,
-		PeerKey:  peerKey,
-		PSK:      pskPtr,
+		Iface:          iface,
+		Mark:           mark,
+		Table:          table,
+		Priority:       priority,
+		PeerKey:        peerKey,
+		PSK:            pskPtr,
+		DomainStrategy: outbounditem.DomainStrategy,
 	}
 	cleanupOnErr := func() {
 		_ = handle.Close()

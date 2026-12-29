@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -198,31 +197,9 @@ func BuildWireguardOutboundJSON(outbounditem panel.Outbound, endpoint string) (m
 		"secretKey": outbounditem.WireguardPrivateKey,
 	}
 
-	addresses, hasIPv6 := wireguardAddresses(outbounditem.WireguardAddress)
+	addresses, _ := wireguardAddresses(outbounditem.WireguardAddress)
 	if len(addresses) > 0 {
 		jsonsettings["address"] = addresses
-	}
-
-	// Per-outbound resolution strategy, chosen by the admin in the panel and passed
-	// through verbatim. Nothing is inferred here: Xray already constrains the strategy
-	// by the address list, so ForceIPv6v4 on a v4-only tunnel degrades to IPv4 for
-	// proxied traffic instead of breaking.
-	if ds, ok := normalizeForceDomainStrategy(outbounditem.DomainStrategy); ok {
-		jsonsettings["domainStrategy"] = ds
-	} else {
-		if strings.TrimSpace(outbounditem.DomainStrategy) != "" {
-			log.WithFields(log.Fields{
-				"name":           outbounditem.Name,
-				"domainStrategy": outbounditem.DomainStrategy,
-			}).Warn("Unrecognised domain_strategy for wireguard outbound; using the legacy default. Allowed: ForceIP, ForceIPv4, ForceIPv6, ForceIPv4v6, ForceIPv6v4")
-		}
-		// Legacy fallback, kept only so nodes talking to an un-upgraded panel behave
-		// exactly as they did before this change. Xray's own default is ForceIP.
-		if hasIPv6 {
-			jsonsettings["domainStrategy"] = "ForceIPv4v6"
-		} else {
-			jsonsettings["domainStrategy"] = "ForceIPv4"
-		}
 	}
 
 	if outbounditem.WireguardMTU > 0 {
@@ -262,14 +239,6 @@ func BuildWireguardOutboundJSON(outbounditem panel.Outbound, endpoint string) (m
 	}
 
 	// Force gVisor userspace TUN when kernel WireGuard is unavailable or WARP reserved bytes are needed.
-	// Configure bounded workers so userspace WireGuard utilizes multi-core without excessive goroutines.
-	workers := runtime.NumCPU()
-	if workers < 1 {
-		workers = 1
-	} else if workers > 4 {
-		workers = 4
-	}
-	jsonsettings["workers"] = workers
 	jsonsettings["noKernelTun"] = true
 
 	return jsonsettings, nil
@@ -339,6 +308,31 @@ func BuildMasqueWarpOutbound(outbounditem panel.Outbound) (*core.OutboundHandler
 	return outbound.Build()
 }
 
+// buildFreedomOutbound builds a panel-configured freedom outbound (e.g. a
+// dedicated IPv6 egress for domains that are blocked/challenged on the host's
+// primary IPv4 address). DomainStrategy accepts the panel Force*/Use* enum.
+func buildFreedomOutbound(outbounditem panel.Outbound) (*core.OutboundHandlerConfig, error) {
+	settings := map[string]interface{}{}
+	if raw := strings.TrimSpace(outbounditem.DomainStrategy); raw != "" {
+		ds, ok := normalizeSockoptDomainStrategy(raw)
+		if !ok {
+			return nil, fmt.Errorf("unsupported domain_strategy %q for freedom outbound", raw)
+		}
+		settings["domainStrategy"] = ds
+	}
+	settingsBytes, err := json.Marshal(settings)
+	if err != nil {
+		return nil, err
+	}
+	rawSettings := json.RawMessage(settingsBytes)
+	outbound := &coreConf.OutboundDetourConfig{
+		Tag:      outbounditem.Name,
+		Protocol: "freedom",
+		Settings: &rawSettings,
+	}
+	return outbound.Build()
+}
+
 func BuildWireguardOutbound(outbounditem panel.Outbound, endpoint string) (*core.OutboundHandlerConfig, error) {
 	jsonsettings, err := BuildWireguardOutboundJSON(outbounditem, endpoint)
 	if err != nil {
@@ -352,25 +346,26 @@ func BuildWireguardOutbound(outbounditem panel.Outbound, endpoint string) (*core
 	rawSettings := json.RawMessage(settings)
 
 	outbound := &coreConf.OutboundDetourConfig{
-		Tag:      outbounditem.Name,
-		Protocol: outbounditem.Protocol,
-		Settings: &rawSettings,
+		Tag:           outbounditem.Name,
+		Protocol:      outbounditem.Protocol,
+		Settings:      &rawSettings,
+		StreamSetting: buildWireguardStreamSettings(outbounditem),
 	}
-	
+
 	// Log the WireGuard outbound config for debugging
 	log.WithFields(log.Fields{
 		"tag":            outbounditem.Name,
 		"address":        outbounditem.WireguardAddress,
 		"endpoint":       endpoint,
 		"mtu":            outbounditem.WireguardMTU,
-		"domainStrategy": jsonsettings["domainStrategy"],
+		"domainStrategy": outbounditem.DomainStrategy,
 		"psk":            strings.TrimSpace(outbounditem.WireguardPeerPresharedKey) != "",
 	}).Info("Built WireGuard outbound config")
 
 	// Endpoint resolution is NOT constrained by the address list the way proxied
 	// traffic is, so a Force*IPv6* strategy can make Xray resolve a hostname endpoint
 	// to an AAAA record this host cannot reach. Warn once per outbound.
-	if ds, _ := jsonsettings["domainStrategy"].(string); strings.HasPrefix(ds, "ForceIPv6") && isHostnameEndpoint(endpoint) && !hasPublicIPv6() {
+	if ds, ok := normalizeForceDomainStrategy(outbounditem.DomainStrategy); ok && strings.HasPrefix(ds, "ForceIPv6") && isHostnameEndpoint(endpoint) && !hasPublicIPv6() {
 		log.WithFields(log.Fields{
 			"tag":            outbounditem.Name,
 			"endpoint":       endpoint,
@@ -379,6 +374,20 @@ func BuildWireguardOutbound(outbounditem panel.Outbound, endpoint string) (*core
 	}
 
 	return outbound.Build()
+}
+
+// buildWireguardStreamSettings maps the panel's per-outbound domain strategy to
+// streamSettings.sockopt.domainStrategy. The node's xray-core fork reads the
+// strategy from there when resolving hostname peer endpoints; the wireguard
+// outbound settings block does not parse a domainStrategy field.
+func buildWireguardStreamSettings(outbounditem panel.Outbound) *coreConf.StreamConfig {
+	ds, ok := normalizeSockoptDomainStrategy(outbounditem.DomainStrategy)
+	if !ok {
+		return nil
+	}
+	return &coreConf.StreamConfig{
+		SocketSettings: &coreConf.SocketConfig{DomainStrategy: ds},
+	}
 }
 
 func GetCustomConfig(serverconfig *panel.ServerConfigResponse) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, map[string]*WireguardOutbound, error) {
@@ -565,73 +574,42 @@ func GetCustomConfig(serverconfig *panel.ServerConfigResponse) (*dns.Config, []*
 	//custom outbound
 	if outboundList != nil {
 		for _, outbounditem := range *outboundList {
-			jsonsettings := map[string]interface{}{
-				"address": outbounditem.Address,
-				"port":    outbounditem.Port,
-			}
 			switch outbounditem.Protocol {
-			case "http":
-				if outbounditem.User != "" {
-					jsonsettings["user"] = outbounditem.User
+			case "freedom", "direct":
+				custom_outbound, err := buildFreedomOutbound(outbounditem)
+				if err != nil {
+					log.WithFields(log.Fields{
+						"name":           outbounditem.Name,
+						"domainStrategy": outbounditem.DomainStrategy,
+						"err":            err,
+					}).Warn("Failed to build freedom outbound, skipping")
+					continue
 				}
-				if outbounditem.Password != "" {
-					jsonsettings["pass"] = outbounditem.Password
+				if hasOutboundWithTag(coreOutboundConfig, custom_outbound.Tag) {
+					continue
 				}
-			case "socks":
-				if outbounditem.User != "" {
-					jsonsettings["user"] = outbounditem.User
+				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
+
+			case "reject":
+				// Named reject outbound: blackhole traffic sent to this tag.
+				if hasOutboundWithTag(coreOutboundConfig, outbounditem.Name) {
+					continue
 				}
-				if outbounditem.Password != "" {
-					jsonsettings["pass"] = outbounditem.Password
+				rejectOutbound, err := (&coreConf.OutboundDetourConfig{
+					Tag:      outbounditem.Name,
+					Protocol: "blackhole",
+				}).Build()
+				if err != nil {
+					log.WithFields(log.Fields{
+						"name": outbounditem.Name,
+						"err":  err,
+					}).Warn("Failed to build reject outbound, skipping")
+					continue
 				}
-			case "shadowsocks":
-				if outbounditem.Cipher != "" {
-					jsonsettings["method"] = outbounditem.Cipher
-				} else {
-					jsonsettings["method"] = "chacha20-ietf-poly1305"
-				}
-				jsonsettings["password"] = outbounditem.Password
-				jsonsettings["uot"] = true
-				jsonsettings["UoTVersion"] = 2
-			case "trojan":
-				jsonsettings["password"] = outbounditem.Password
-			case "vmess":
-				jsonsettings["id"] = outbounditem.Password
-			case "vless":
-				jsonsettings["id"] = outbounditem.Password
-				enc := outbounditem.Encryption
-				if enc == "" {
-					enc = "none"
-				}
-				jsonsettings["encryption"] = enc
-				if outbounditem.Flow != "" {
-					jsonsettings["flow"] = outbounditem.Flow
-				}
+				coreOutboundConfig = append(coreOutboundConfig, rejectOutbound)
+
 			case "wireguard":
-				endpoint := outbounditem.WireguardPeerEndpoint
-				if endpoint != "" {
-					host, port, err := net.SplitHostPort(endpoint)
-					if err == nil {
-						if ip := net.ParseIP(host); ip == nil {
-							ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-							ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-							if err == nil && len(ips) > 0 {
-								var targetIP net.IP
-								for _, ip := range ips {
-									if ip.To4() != nil {
-										targetIP = ip
-										break
-									}
-								}
-								if targetIP == nil {
-									targetIP = ips[0]
-								}
-								endpoint = net.JoinHostPort(targetIP.String(), port)
-							}
-							cancel()
-						}
-					}
-				}
+				endpoint := resolveWireguardEndpoint(outbounditem)
 
 				if hasOutboundWithTag(coreOutboundConfig, outbounditem.Name) {
 					continue
@@ -660,7 +638,7 @@ func GetCustomConfig(serverconfig *panel.ServerConfigResponse) (*dns.Config, []*
 					KernelHandle: kernelHandle,
 				}
 				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
-				continue
+
 			case "masque":
 				custom_outbound, err := BuildMasqueWarpOutbound(outbounditem)
 				if err != nil {
@@ -674,145 +652,25 @@ func GetCustomConfig(serverconfig *panel.ServerConfigResponse) (*dns.Config, []*
 					continue
 				}
 				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
-				continue
+
+			case "http", "socks", "shadowsocks", "trojan", "vmess", "vless":
+				custom_outbound, err := buildProxyOutbound(outbounditem)
+				if err != nil {
+					log.WithFields(log.Fields{
+						"name":     outbounditem.Name,
+						"protocol": outbounditem.Protocol,
+						"err":      err,
+					}).Warn("Failed to build custom outbound, skipping")
+					continue
+				}
+				if hasOutboundWithTag(coreOutboundConfig, custom_outbound.Tag) {
+					continue
+				}
+				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
+
 			default:
 				continue
 			}
-
-			settings, _ := json.Marshal(jsonsettings)
-			rawSettings := json.RawMessage(settings)
-
-			var outbound *coreConf.OutboundDetourConfig
-
-			// Setup transport network
-				transport := outbounditem.Transport
-				if transport == "" {
-					transport = "tcp"
-				}
-				protoT := coreConf.TransportProtocol(transport)
-				streamSettings := &coreConf.StreamConfig{Network: &protoT}
-
-				switch transport {
-				case "tcp":
-					streamSettings.TCPSettings = &coreConf.TCPConfig{}
-					if outbounditem.TCPHeaderType == "http" {
-						httpHeader := map[string]interface{}{
-							"type":    "http",
-							"request": map[string]interface{}{},
-						}
-						request := httpHeader["request"].(map[string]interface{})
-						path := outbounditem.TCPHeaderPath
-						if path == "" {
-							path = "/"
-						}
-						request["path"] = []string{path}
-						if len(outbounditem.TCPHeaderHost) > 0 {
-							request["headers"] = map[string]interface{}{
-								"Host": outbounditem.TCPHeaderHost,
-							}
-						}
-						headerJSON, err := json.Marshal(httpHeader)
-						if err == nil {
-							streamSettings.TCPSettings.HeaderConfig = json.RawMessage(headerJSON)
-						}
-					}
-				case "ws", "websocket":
-					streamSettings.WSSettings = &coreConf.WebSocketConfig{
-						Host: outbounditem.Host,
-						Path: outbounditem.Path,
-					}
-				case "grpc":
-					streamSettings.GRPCSettings = &coreConf.GRPCConfig{
-						ServiceName: outbounditem.ServiceName,
-					}
-				case "httpupgrade":
-					streamSettings.HTTPUPGRADESettings = &coreConf.HttpUpgradeConfig{
-						Host: outbounditem.Host,
-						Path: outbounditem.Path,
-					}
-				case "splithttp", "xhttp":
-					streamSettings.SplitHTTPSettings = &coreConf.SplitHTTPConfig{
-						Host: outbounditem.Host,
-						Path: outbounditem.Path,
-					}
-				}
-
-				// Setup security (TLS/Reality)
-				security := outbounditem.Security
-				if security == "tls" {
-					streamSettings.Security = "tls"
-					tlsConf := &coreConf.TLSConfig{
-						ServerName:    outbounditem.SNI,
-						AllowInsecure: outbounditem.AllowInsecure,
-						Fingerprint:   outbounditem.Fingerprint,
-					}
-					if outbounditem.EchConfigList != "" {
-						tlsConf.ECHConfigList = outbounditem.EchConfigList
-						tlsConf.MinVersion = "1.3"
-					}
-					streamSettings.TLSSettings = tlsConf
-				} else if security == "reality" {
-					streamSettings.Security = "reality"
-					streamSettings.REALITYSettings = &coreConf.REALITYConfig{
-						ServerName:  outbounditem.SNI,
-						Fingerprint: outbounditem.Fingerprint,
-						PublicKey:   outbounditem.RealityPublicKey,
-						ShortId:     outbounditem.RealityShortId,
-						SpiderX:     outbounditem.RealitySpiderX,
-					}
-				}
-
-				if outbounditem.DialerProxy != "" {
-					if streamSettings.SocketSettings == nil {
-						streamSettings.SocketSettings = &coreConf.SocketConfig{}
-					}
-					streamSettings.SocketSettings.DialerProxy = outbounditem.DialerProxy
-				}
-
-				outbound = &coreConf.OutboundDetourConfig{
-					Tag:           outbounditem.Name,
-					Protocol:      outbounditem.Protocol,
-					Settings:      &rawSettings,
-					StreamSetting: streamSettings,
-				}
-
-				// Per-outbound domain resolution strategy for non-wireguard outbounds.
-				// Xray exposes no settings.domainStrategy for these protocols, so the
-				// strategy goes on streamSettings.sockopt.domainStrategy, which accepts
-				// the AsIs / Use* / Force* families. streamSettings is a pointer already
-				// stored on the detour config, so mutating it here is safe.
-				if ds, ok := normalizeSockoptDomainStrategy(outbounditem.DomainStrategy); ok {
-					if streamSettings.SocketSettings == nil {
-						streamSettings.SocketSettings = &coreConf.SocketConfig{}
-					}
-					streamSettings.SocketSettings.DomainStrategy = ds
-					log.WithFields(log.Fields{
-						"name":           outbounditem.Name,
-						"protocol":       outbounditem.Protocol,
-						"domainStrategy": ds,
-					}).Info("Applied per-outbound sockopt domainStrategy")
-				} else if strings.TrimSpace(outbounditem.DomainStrategy) != "" {
-					log.WithFields(log.Fields{
-						"name":           outbounditem.Name,
-						"protocol":       outbounditem.Protocol,
-						"domainStrategy": outbounditem.DomainStrategy,
-					}).Warn("Ignoring unrecognised domain_strategy for outbound")
-				}
-
-			custom_outbound, err := outbound.Build()
-			if err != nil {
-				log.WithFields(log.Fields{
-					"name":     outbounditem.Name,
-					"protocol": outbounditem.Protocol,
-					"err":      err,
-				}).Warn("Failed to build custom outbound, skipping")
-				continue
-			}
-
-			if hasOutboundWithTag(coreOutboundConfig, custom_outbound.Tag) {
-				continue
-			}
-			coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
 		}
 	}
 
@@ -925,4 +783,219 @@ func GetCustomConfig(serverconfig *panel.ServerConfigResponse) (*dns.Config, []*
 		return nil, nil, nil, nil, err
 	}
 	return DnsConfig, coreOutboundConfig, RouterConfig, wgOutbounds, nil
+}
+
+// resolveWireguardEndpoint resolves a hostname peer endpoint to an IP matching
+// the panel's per-outbound domain strategy. IP literals and resolution failures
+// return the endpoint unchanged.
+func resolveWireguardEndpoint(outbounditem panel.Outbound) string {
+	endpoint := outbounditem.WireguardPeerEndpoint
+	if endpoint == "" {
+		return endpoint
+	}
+	host, port, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return endpoint
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return endpoint
+	}
+	if targetIP := selectWireguardEndpointIP(ips, outbounditem.DomainStrategy); targetIP != nil {
+		return net.JoinHostPort(targetIP.String(), port)
+	}
+	return endpoint
+}
+
+// buildProxyOutbound builds a standard proxy-protocol outbound (http, socks,
+// shadowsocks, trojan, vmess, vless) including transport and security settings.
+func buildProxyOutbound(outbounditem panel.Outbound) (*core.OutboundHandlerConfig, error) {
+	jsonsettings := map[string]interface{}{
+		"address": outbounditem.Address,
+		"port":    outbounditem.Port,
+	}
+	switch outbounditem.Protocol {
+	case "http":
+		if outbounditem.User != "" {
+			jsonsettings["user"] = outbounditem.User
+		}
+		if outbounditem.Password != "" {
+			jsonsettings["pass"] = outbounditem.Password
+		}
+	case "socks":
+		if outbounditem.User != "" {
+			jsonsettings["user"] = outbounditem.User
+		}
+		if outbounditem.Password != "" {
+			jsonsettings["pass"] = outbounditem.Password
+		}
+	case "shadowsocks":
+		if outbounditem.Cipher != "" {
+			jsonsettings["method"] = outbounditem.Cipher
+		} else {
+			jsonsettings["method"] = "chacha20-ietf-poly1305"
+		}
+		jsonsettings["password"] = outbounditem.Password
+		jsonsettings["uot"] = true
+		jsonsettings["UoTVersion"] = 2
+	case "trojan":
+		jsonsettings["password"] = outbounditem.Password
+	case "vmess":
+		jsonsettings["id"] = outbounditem.Password
+	case "vless":
+		jsonsettings["id"] = outbounditem.Password
+		enc := outbounditem.Encryption
+		if enc == "" {
+			enc = "none"
+		}
+		jsonsettings["encryption"] = enc
+		if outbounditem.Flow != "" {
+			jsonsettings["flow"] = outbounditem.Flow
+		}
+	default:
+		return nil, fmt.Errorf("unsupported proxy protocol %q", outbounditem.Protocol)
+	}
+
+	settings, err := json.Marshal(jsonsettings)
+	if err != nil {
+		return nil, err
+	}
+	rawSettings := json.RawMessage(settings)
+
+	// Setup transport network
+	transport := outbounditem.Transport
+	if transport == "" {
+		transport = "tcp"
+	}
+	protoT := coreConf.TransportProtocol(transport)
+	streamSettings := &coreConf.StreamConfig{Network: &protoT}
+
+	switch transport {
+	case "tcp":
+		streamSettings.TCPSettings = &coreConf.TCPConfig{}
+		if outbounditem.TCPHeaderType == "http" {
+			httpHeader := map[string]interface{}{
+				"type":    "http",
+				"request": map[string]interface{}{},
+			}
+			request := httpHeader["request"].(map[string]interface{})
+			path := outbounditem.TCPHeaderPath
+			if path == "" {
+				path = "/"
+			}
+			request["path"] = []string{path}
+			if len(outbounditem.TCPHeaderHost) > 0 {
+				request["headers"] = map[string]interface{}{
+					"Host": outbounditem.TCPHeaderHost,
+				}
+			}
+			headerJSON, err := json.Marshal(httpHeader)
+			if err == nil {
+				streamSettings.TCPSettings.HeaderConfig = json.RawMessage(headerJSON)
+			}
+		}
+	case "ws", "websocket":
+		streamSettings.WSSettings = &coreConf.WebSocketConfig{
+			Host: outbounditem.Host,
+			Path: outbounditem.Path,
+		}
+	case "grpc":
+		streamSettings.GRPCSettings = &coreConf.GRPCConfig{
+			ServiceName: outbounditem.ServiceName,
+		}
+	case "httpupgrade":
+		streamSettings.HTTPUPGRADESettings = &coreConf.HttpUpgradeConfig{
+			Host: outbounditem.Host,
+			Path: outbounditem.Path,
+		}
+	case "splithttp", "xhttp":
+		streamSettings.SplitHTTPSettings = &coreConf.SplitHTTPConfig{
+			Host: outbounditem.Host,
+			Path: outbounditem.Path,
+			Mode: outbounditem.XhttpMode,
+		}
+	}
+
+	// Setup security (TLS/Reality)
+	security := outbounditem.Security
+	if security == "tls" {
+		streamSettings.Security = "tls"
+		tlsConf := &coreConf.TLSConfig{
+			ServerName:    outbounditem.SNI,
+			AllowInsecure: outbounditem.AllowInsecure,
+			Fingerprint:   outbounditem.Fingerprint,
+		}
+		if outbounditem.EchConfigList != "" {
+			tlsConf.ECHConfigList = outbounditem.EchConfigList
+			tlsConf.MinVersion = "1.3"
+		}
+		streamSettings.TLSSettings = tlsConf
+	} else if security == "reality" {
+		streamSettings.Security = "reality"
+		streamSettings.REALITYSettings = &coreConf.REALITYConfig{
+			ServerName:  outbounditem.SNI,
+			Fingerprint: outbounditem.Fingerprint,
+			PublicKey:   outbounditem.RealityPublicKey,
+			ShortId:     outbounditem.RealityShortId,
+			SpiderX:     outbounditem.RealitySpiderX,
+		}
+	}
+
+	if outbounditem.DialerProxy != "" {
+		if streamSettings.SocketSettings == nil {
+			streamSettings.SocketSettings = &coreConf.SocketConfig{}
+		}
+		streamSettings.SocketSettings.DialerProxy = outbounditem.DialerProxy
+	}
+
+	outbound := &coreConf.OutboundDetourConfig{
+		Tag:           outbounditem.Name,
+		Protocol:      outbounditem.Protocol,
+		Settings:      &rawSettings,
+		StreamSetting: streamSettings,
+	}
+
+	// Per-outbound domain resolution strategy for non-wireguard outbounds.
+	if ds, ok := normalizeSockoptDomainStrategy(outbounditem.DomainStrategy); ok {
+		if streamSettings.SocketSettings == nil {
+			streamSettings.SocketSettings = &coreConf.SocketConfig{}
+		}
+		streamSettings.SocketSettings.DomainStrategy = ds
+	} else if strings.TrimSpace(outbounditem.DomainStrategy) != "" {
+		log.WithFields(log.Fields{
+			"name":           outbounditem.Name,
+			"protocol":       outbounditem.Protocol,
+			"domainStrategy": outbounditem.DomainStrategy,
+		}).Warn("Ignoring unrecognised domain_strategy for outbound")
+	}
+
+	return outbound.Build()
+}
+
+// BuildPanelOutboundForDraft builds one panel outbound for the isolated draft
+// test core. WireGuard always uses the userspace path so draft tests never
+// create kernel interfaces or policy routing rules.
+func BuildPanelOutboundForDraft(outbounditem panel.Outbound) (*core.OutboundHandlerConfig, error) {
+	switch outbounditem.Protocol {
+	case "freedom", "direct":
+		return buildFreedomOutbound(outbounditem)
+	case "reject":
+		return (&coreConf.OutboundDetourConfig{
+			Tag:      outbounditem.Name,
+			Protocol: "blackhole",
+		}).Build()
+	case "wireguard":
+		return BuildWireguardOutbound(outbounditem, resolveWireguardEndpoint(outbounditem))
+	case "masque":
+		return BuildMasqueWarpOutbound(outbounditem)
+	case "http", "socks", "shadowsocks", "trojan", "vmess", "vless":
+		return buildProxyOutbound(outbounditem)
+	default:
+		return nil, fmt.Errorf("unsupported outbound protocol %q", outbounditem.Protocol)
+	}
 }

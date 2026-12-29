@@ -19,11 +19,12 @@ type NodeInfo struct {
 }
 
 type ServerPushStatusRequest struct {
-	Cpu       float64 `json:"cpu"`
-	Mem       float64 `json:"mem"`
-	Disk      float64 `json:"disk"`
-	UpdatedAt int64   `json:"updated_at"`
-	PingMs    int     `json:"ping_ms,omitempty"`
+	Cpu        float64 `json:"cpu"`
+	Mem        float64 `json:"mem"`
+	Disk       float64 `json:"disk"`
+	UpdatedAt  int64   `json:"updated_at"`
+	PingMs     int     `json:"ping_ms,omitempty"`
+	ConfigHash string  `json:"config_hash,omitempty"`
 }
 
 type NodeStatus struct {
@@ -41,11 +42,12 @@ func (c *ClientV1) GetLastApiLatency() int {
 func (c *ClientV1) ReportNodeStatus(nodeStatus *NodeStatus) (err error) {
 	p := "/v1/server/status"
 	status := ServerPushStatusRequest{
-		Cpu:       nodeStatus.CPU,
-		Mem:       nodeStatus.Mem,
-		Disk:      nodeStatus.Disk,
-		UpdatedAt: time.Now().UnixMilli(),
-		PingMs:    nodeStatus.PingMs,
+		Cpu:        nodeStatus.CPU,
+		Mem:        nodeStatus.Mem,
+		Disk:       nodeStatus.Disk,
+		UpdatedAt:  time.Now().UnixMilli(),
+		PingMs:     nodeStatus.PingMs,
+		ConfigHash: AppliedOutboundHash(),
 	}
 	start := time.Now()
 	r, err := c.Client.R().SetBody(status).ForceContentType("application/json").Post(p)
@@ -120,4 +122,3 @@ func (c *ClientV1) ReportServiceProbes(serverId int, probes []NodeServiceProbeIt
 	}
 	return nil
 }
-

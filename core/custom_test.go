@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/archnets/node/api/panel"
@@ -42,7 +43,6 @@ func TestGetCustomConfig_Wireguard(t *testing.T) {
 	settings, err := BuildWireguardOutboundJSON(outboundIPv4, "162.159.192.1:2408")
 	assert.NoError(t, err)
 	assert.Equal(t, "private_key_v4", settings["secretKey"])
-	assert.Equal(t, "ForceIPv4", settings["domainStrategy"])
 	assert.Equal(t, 1420, settings["mtu"])
 	assert.Equal(t, []string{"172.16.0.2/32"}, settings["address"])
 	assert.Equal(t, []int{1, 2, 3}, settings["reserved"])
@@ -85,8 +85,47 @@ func TestGetCustomConfig_Wireguard_IPv6(t *testing.T) {
 	// Assert dual-stack settings
 	settings, err := BuildWireguardOutboundJSON(outboundDual, "162.159.192.1:2408")
 	assert.NoError(t, err)
-	assert.Equal(t, "ForceIPv4v6", settings["domainStrategy"])
 	assert.Equal(t, []string{"172.16.0.2/32", "2606:4700:110:8f86:3ab3:7f16:c22c:c339/128"}, settings["address"])
+}
+
+func TestGetCustomConfig_NamedDirectRejectAndXhttpMode(t *testing.T) {
+	outbounds := []panel.Outbound{
+		{Name: "my-direct", Protocol: "direct"},
+		{Name: "my-reject", Protocol: "reject"},
+		{
+			Name:      "xhttp-out",
+			Protocol:  "vless",
+			Address:   "10.0.0.1",
+			Port:      443,
+			Password:  "11111111-1111-1111-1111-111111111111",
+			Transport: "xhttp",
+			Host:      "example.com",
+			Path:      "/x",
+			XhttpMode: "stream-up",
+			Security:  "none",
+		},
+	}
+
+	serverConfig := &panel.ServerConfigResponse{
+		Data: &panel.Data{Outbound: &outbounds},
+	}
+
+	_, outboundCfg, _, _, err := GetCustomConfig(serverConfig)
+	assert.NoError(t, err)
+
+	tags := map[string]bool{}
+	for _, o := range outboundCfg {
+		if o != nil {
+			tags[o.Tag] = true
+		}
+	}
+	assert.True(t, tags["my-direct"], "named direct outbound must be built")
+	assert.True(t, tags["my-reject"], "named reject outbound must be built")
+	assert.True(t, tags["xhttp-out"], "xhttp vless outbound must be built")
+
+	var parsed panel.Outbound
+	assert.NoError(t, json.Unmarshal([]byte(`{"name":"x","protocol":"vless","xhttp_mode":"packet-up"}`), &parsed))
+	assert.Equal(t, "packet-up", parsed.XhttpMode)
 }
 
 func TestGetNextEndpoint_Rotation(t *testing.T) {
@@ -188,4 +227,3 @@ func TestGetCustomConfig_DirectOutboundAndRouting(t *testing.T) {
 	}
 	assert.Equal(t, 2, directRuleCount, "expected both direct and legacy Default to route to tag 'direct'")
 }
-

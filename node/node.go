@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -314,6 +315,19 @@ func closeParallel[T any](items []T, label string, close func(T) error) {
 		}(item)
 	}
 	wg.Wait()
+}
+
+// TestOutboundNow runs a live outbound test on the primary reporter's Xray core.
+func (n *Node) TestOutboundNow(outboundTag string, testURL string) vCore.OutboundTestOutcome {
+	if n == nil {
+		return vCore.OutboundTestOutcome{Status: "failed", Error: "node not initialized"}
+	}
+	for _, c := range n.xrayControllers {
+		if c != nil && c.isPrimaryReporter && c.server != nil {
+			return c.server.TestOutbound(context.Background(), outboundTag, testURL)
+		}
+	}
+	return vCore.OutboundTestOutcome{Status: "failed", Error: "no xray node available"}
 }
 
 func (n *Node) RunServiceProbeNow(serviceKey string) (int, error) {

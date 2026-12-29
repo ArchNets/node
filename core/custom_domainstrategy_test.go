@@ -29,14 +29,16 @@ func newWgOutbound(address, strategy string) panel.Outbound {
 	}
 }
 
-// The panel-selected strategy must be passed through verbatim, and nothing may be
-// inferred from the address list except when the panel sent no strategy at all.
+// The panel-selected strategy must be passed through verbatim on
+// streamSettings.sockopt.domainStrategy (the field xray-core reads when
+// resolving hostname peer endpoints); the outbound settings block must not
+// carry domainStrategy because xray-core does not parse it there.
 func TestWireguardDomainStrategy_PassThrough(t *testing.T) {
 	cases := []struct {
 		name     string
 		address  string
 		strategy string
-		want     string
+		want     string // empty means no stream settings emitted
 	}{
 		{"ForceIPv6v4 dual stack", testDualStackAddress, "ForceIPv6v4", "ForceIPv6v4"},
 		{"ForceIPv6v4 v4-only address is still honoured", testV4OnlyAddress, "ForceIPv6v4", "ForceIPv6v4"},
@@ -46,18 +48,28 @@ func TestWireguardDomainStrategy_PassThrough(t *testing.T) {
 		{"ForceIP", testDualStackAddress, "ForceIP", "ForceIP"},
 		{"case insensitive", testDualStackAddress, "forceipv6v4", "ForceIPv6v4"},
 		{"surrounding whitespace tolerated", testDualStackAddress, "  ForceIPv6v4  ", "ForceIPv6v4"},
-		{"empty keeps legacy dual-stack default", testDualStackAddress, "", "ForceIPv4v6"},
-		{"empty keeps legacy v4-only default", testV4OnlyAddress, "", "ForceIPv4"},
-		{"Use* rejected for wireguard", testDualStackAddress, "UseIPv6v4", "ForceIPv4v6"},
-		{"garbage rejected", testV4OnlyAddress, "nonsense", "ForceIPv4"},
+		{"sockopt Use* family is accepted", testDualStackAddress, "UseIPv6v4", "UseIPv6v4"},
+		{"empty leaves strategy unset", testDualStackAddress, "", ""},
+		{"garbage rejected", testV4OnlyAddress, "nonsense", ""},
 	}
 
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			settings, err := BuildWireguardOutboundJSON(newWgOutbound(tc.address, tc.strategy), testEndpoint)
+			out := newWgOutbound(tc.address, tc.strategy)
+			settings, err := BuildWireguardOutboundJSON(out, testEndpoint)
 			assert.NoError(t, err)
-			assert.Equal(t, tc.want, settings["domainStrategy"])
+			_, hasDS := settings["domainStrategy"]
+			assert.False(t, hasDS, "settings block must not carry domainStrategy")
+
+			stream := buildWireguardStreamSettings(out)
+			if tc.want == "" {
+				assert.Nil(t, stream)
+				return
+			}
+			if assert.NotNil(t, stream) && assert.NotNil(t, stream.SocketSettings) {
+				assert.Equal(t, tc.want, stream.SocketSettings.DomainStrategy)
+			}
 		})
 	}
 }

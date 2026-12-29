@@ -70,29 +70,30 @@ type DNSItem struct {
 }
 
 type Outbound struct {
-	Name             string `json:"name"`
-	Protocol         string `json:"protocol"`
-	Address          string `json:"address"`
-	Port             int    `json:"port"`
-	Password         string `json:"password"`
-	Transport        string `json:"transport,omitempty"`
-	Host             string `json:"host,omitempty"`
-	Path             string `json:"path,omitempty"`
-	ServiceName      string `json:"service_name,omitempty"`
-	TCPHeaderType    string `json:"tcp_header_type,omitempty"`
-	TCPHeaderHost    string `json:"tcp_header_host,omitempty"`
-	TCPHeaderPath    string `json:"tcp_header_path,omitempty"`
-	Security         string `json:"security,omitempty"`
-	SNI              string `json:"sni,omitempty"`
-	AllowInsecure    bool   `json:"allow_insecure,omitempty"`
-	Fingerprint      string `json:"fingerprint,omitempty"`
-	RealityPublicKey string `json:"reality_public_key,omitempty"`
-	RealityShortId   string `json:"reality_short_id,omitempty"`
-	RealitySpiderX   string `json:"reality_spider_x,omitempty"`
-	Flow             string `json:"flow,omitempty"`
-	Cipher           string `json:"cipher,omitempty"`
-	User             string `json:"user,omitempty"`
-	Encryption       string `json:"encryption,omitempty"` // VLESS encryption: "none", "mlkem768x25519plus", etc.
+	Name             string   `json:"name"`
+	Protocol         string   `json:"protocol"`
+	Address          string   `json:"address"`
+	Port             int      `json:"port"`
+	Password         string   `json:"password"`
+	Transport        string   `json:"transport,omitempty"`
+	Host             string   `json:"host,omitempty"`
+	Path             string   `json:"path,omitempty"`
+	XhttpMode        string   `json:"xhttp_mode,omitempty"`
+	ServiceName      string   `json:"service_name,omitempty"`
+	TCPHeaderType    string   `json:"tcp_header_type,omitempty"`
+	TCPHeaderHost    []string `json:"tcp_header_host,omitempty"`
+	TCPHeaderPath    string   `json:"tcp_header_path,omitempty"`
+	Security         string   `json:"security,omitempty"`
+	SNI              string   `json:"sni,omitempty"`
+	AllowInsecure    bool     `json:"allow_insecure,omitempty"`
+	Fingerprint      string   `json:"fingerprint,omitempty"`
+	RealityPublicKey string   `json:"reality_public_key,omitempty"`
+	RealityShortId   string   `json:"reality_short_id,omitempty"`
+	RealitySpiderX   string   `json:"reality_spider_x,omitempty"`
+	Flow             string   `json:"flow,omitempty"`
+	Cipher           string   `json:"cipher,omitempty"`
+	User             string   `json:"user,omitempty"`
+	Encryption       string   `json:"encryption,omitempty"` // VLESS encryption: "none", "mlkem768x25519plus", etc.
 
 	// WireGuard outbound extensions
 	WireguardPrivateKey    string `json:"wireguard_private_key,omitempty"`
@@ -406,6 +407,18 @@ func GetServerConfig(c *ClientV2) (*ServerConfigResponse, error) {
 	}
 	c.responseBodyHash = newBodyHash
 	c.ServerConfigEtag = r.Header().Get("ETag")
+
+	// Remember the hash of the raw outbound array so the panel can verify when the
+	// node has applied the current outbound config (see MarkAppliedOutboundHash).
+	var rawOutbound struct {
+		Data struct {
+			Outbound json.RawMessage `json:"outbound"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(r.Body(), &rawOutbound); err == nil && len(rawOutbound.Data.Outbound) > 0 {
+		outboundHash := sha256.Sum256(rawOutbound.Data.Outbound)
+		setPendingAppliedOutboundHash(hex.EncodeToString(outboundHash[:]))
+	}
 
 	defer func() {
 		if r.RawBody() != nil {

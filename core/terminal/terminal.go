@@ -51,20 +51,47 @@ type TerminalResizeMessage struct {
 
 // Controller manages remote interactive terminal sessions between backend and node
 type Controller struct {
-	apiHost             string
-	serverID            int
-	secretKey           string
-	httpClient          *http.Client
-	stopCh              chan struct{}
-	mu                  sync.Mutex
-	active              bool
-	serviceProbeHandler func(ctx context.Context, serviceKey string) (int, error)
+	apiHost                  string
+	serverID                 int
+	secretKey                string
+	httpClient               *http.Client
+	stopCh                   chan struct{}
+	mu                       sync.Mutex
+	active                   bool
+	serviceProbeHandler      func(ctx context.Context, serviceKey string) (int, error)
+	outboundTestHandler      func(ctx context.Context, outboundTag, testURL string) OutboundTestResult
+	outboundDraftTestHandler func(ctx context.Context, outboundJSON, testURL string) OutboundTestResult
+}
+
+// OutboundTestResult is the JSON payload reported back for an outbound_test task.
+type OutboundTestResult struct {
+	Status    string `json:"status"`
+	HTTPCode  int    `json:"http_code,omitempty"`
+	ConnectMs int64  `json:"connect_ms,omitempty"`
+	TTFBMs    int64  `json:"ttfb_ms,omitempty"`
+	TotalMs   int64  `json:"total_ms,omitempty"`
+	ExitIP    string `json:"exit_ip,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // SetServiceProbeHandler registers a callback executed when backend dispatches a service_probe task over HTTPS.
 func (c *Controller) SetServiceProbeHandler(fn func(ctx context.Context, serviceKey string) (int, error)) {
 	c.mu.Lock()
 	c.serviceProbeHandler = fn
+	c.mu.Unlock()
+}
+
+// SetOutboundTestHandler registers a callback executed when backend dispatches an outbound_test task over HTTPS.
+func (c *Controller) SetOutboundTestHandler(fn func(ctx context.Context, outboundTag, testURL string) OutboundTestResult) {
+	c.mu.Lock()
+	c.outboundTestHandler = fn
+	c.mu.Unlock()
+}
+
+// SetOutboundDraftTestHandler registers a callback executed when backend dispatches an outbound_draft_test task over HTTPS.
+func (c *Controller) SetOutboundDraftTestHandler(fn func(ctx context.Context, outboundJSON, testURL string) OutboundTestResult) {
+	c.mu.Lock()
+	c.outboundDraftTestHandler = fn
 	c.mu.Unlock()
 }
 
@@ -340,26 +367,28 @@ func (c *Controller) runFsAction(req *FsRequest) FsResponse {
 }
 
 type httpNodeTask struct {
-	ID         string     `json:"id"`
-	Action     string     `json:"action"` // "xray_probe" | "shell" | "fs"
-	Command    string     `json:"command,omitempty"`
-	TimeoutSec int        `json:"timeout_sec,omitempty"`
-	Fs         *FsRequest `json:"fs,omitempty"`
-	ConfigJSON string     `json:"config_json,omitempty"`
-	TestURL    string     `json:"test_url,omitempty"`
+	ID          string     `json:"id"`
+	Action      string     `json:"action"` // "xray_probe" | "shell" | "fs" | "service_probe" | "outbound_test"
+	Command     string     `json:"command,omitempty"`
+	OutboundTag string     `json:"outbound_tag,omitempty"`
+	TimeoutSec  int        `json:"timeout_sec,omitempty"`
+	Fs          *FsRequest `json:"fs,omitempty"`
+	ConfigJSON  string     `json:"config_json,omitempty"`
+	TestURL     string     `json:"test_url,omitempty"`
 }
 
 type httpTaskResultPayload struct {
-	ID        string      `json:"id"`
-	Success   bool        `json:"success"`
-	Error     string      `json:"error,omitempty"`
-	Output    string      `json:"output,omitempty"`
-	ExitCode  int         `json:"exit_code,omitempty"`
-	Fs        *FsResponse `json:"fs,omitempty"`
-	HTTPCode  int         `json:"http_code,omitempty"`
-	ConnectMs int64       `json:"connect_ms,omitempty"`
-	TTFBMs    int64       `json:"ttfb_ms,omitempty"`
-	TotalMs   int64       `json:"total_ms,omitempty"`
+	ID        string              `json:"id"`
+	Success   bool                `json:"success"`
+	Error     string              `json:"error,omitempty"`
+	Output    string              `json:"output,omitempty"`
+	ExitCode  int                 `json:"exit_code,omitempty"`
+	Fs        *FsResponse         `json:"fs,omitempty"`
+	Outbound  *OutboundTestResult `json:"outbound,omitempty"`
+	HTTPCode  int                 `json:"http_code,omitempty"`
+	ConnectMs int64               `json:"connect_ms,omitempty"`
+	TTFBMs    int64               `json:"ttfb_ms,omitempty"`
+	TotalMs   int64               `json:"total_ms,omitempty"`
 }
 
 func (c *Controller) listenForHTTPTasks() {
@@ -479,6 +508,32 @@ func (c *Controller) executeHTTPTask(t httpNodeTask) {
 				res.Success = true
 				res.Output = fmt.Sprintf("probed=%d", count)
 			}
+		}
+
+	case "outbound_test":
+		c.mu.Lock()
+		handler := c.outboundTestHandler
+		c.mu.Unlock()
+		if handler == nil {
+			res.Error = "outbound test handler not registered"
+		} else {
+			outcome := handler(ctx, t.OutboundTag, t.TestURL)
+			res.Outbound = &outcome
+			res.Success = outcome.Status == "ok" || outcome.Status == "degraded"
+			res.Error = outcome.Error
+		}
+
+	case "outbound_draft_test":
+		c.mu.Lock()
+		handler := c.outboundDraftTestHandler
+		c.mu.Unlock()
+		if handler == nil {
+			res.Error = "outbound draft test handler not registered"
+		} else {
+			outcome := handler(ctx, t.ConfigJSON, t.TestURL)
+			res.Outbound = &outcome
+			res.Success = outcome.Status == "ok" || outcome.Status == "degraded"
+			res.Error = outcome.Error
 		}
 
 	default:

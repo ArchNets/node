@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -37,10 +38,53 @@ func TestWireguardOutboundClassificationAndWorkers(t *testing.T) {
 
 	settings, err := BuildWireguardOutboundJSON(customPeer, customPeer.WireguardPeerEndpoint)
 	assert.NoError(t, err)
-	workers, ok := settings["workers"].(int)
-	assert.True(t, ok)
-	assert.GreaterOrEqual(t, workers, 1)
-	assert.LessOrEqual(t, workers, 4)
+	assert.Equal(t, customPeer.WireguardPrivateKey, settings["secretKey"])
+	assert.True(t, settings["noKernelTun"].(bool))
+	_, hasDomainStrategy := settings["domainStrategy"]
+	assert.False(t, hasDomainStrategy, "xray-core does not parse domainStrategy in wireguard outbound settings")
+	_, hasWorkers := settings["workers"]
+	assert.False(t, hasWorkers, "xray-core does not parse workers in wireguard outbound settings")
+}
+
+func TestSelectWireguardEndpointIP(t *testing.T) {
+	v4 := net.ParseIP("1.2.3.4")
+	v6 := net.ParseIP("2001:db8::1")
+	ips := []net.IP{v6, v4}
+
+	cases := []struct {
+		strategy string
+		want     net.IP
+	}{
+		{"", v4}, // legacy IPv4-first preference
+		{"ForceIP", v4},
+		{"ForceIPv4", v4},
+		{"ForceIPv6", v6},
+		{"ForceIPv4v6", v4},
+		{"ForceIPv6v4", v6},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, selectWireguardEndpointIP(ips, tc.strategy), "strategy %q", tc.strategy)
+	}
+
+	// Strict single-family strategies must not fall back to the other family.
+	assert.Nil(t, selectWireguardEndpointIP([]net.IP{v4}, "ForceIPv6"))
+	assert.Nil(t, selectWireguardEndpointIP([]net.IP{v6}, "ForceIPv4"))
+
+	// Dual-preference strategies fall back when one family is missing.
+	assert.Equal(t, v4, selectWireguardEndpointIP([]net.IP{v4}, "ForceIPv6v4"))
+	assert.Equal(t, v6, selectWireguardEndpointIP([]net.IP{v6}, "ForceIPv4v6"))
+	assert.Nil(t, selectWireguardEndpointIP(nil, "ForceIPv4"))
+}
+
+func TestBuildWireguardStreamSettings(t *testing.T) {
+	assert.Nil(t, buildWireguardStreamSettings(panel.Outbound{}))
+
+	stream := buildWireguardStreamSettings(panel.Outbound{DomainStrategy: "ForceIPv6v4"})
+	if assert.NotNil(t, stream) && assert.NotNil(t, stream.SocketSettings) {
+		assert.Equal(t, "ForceIPv6v4", stream.SocketSettings.DomainStrategy)
+	}
+
+	assert.Nil(t, buildWireguardStreamSettings(panel.Outbound{DomainStrategy: "garbage"}))
 }
 
 func TestMapFreedomDomainStrategyAndKernelConfig(t *testing.T) {
