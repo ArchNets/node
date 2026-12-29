@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -133,8 +134,26 @@ func runOutboundHTTPProbe(ctx context.Context, testURL string, dial func(ctx con
 	}
 	if strings.HasSuffix(parsedURL.Path, "/cdn-cgi/trace") {
 		outcome.ExitIP = parseCloudflareTraceExitIP(body)
+	} else if exitIP := parseJSONIPBody(body); exitIP != "" {
+		outcome.ExitIP = exitIP
 	}
 	return outcome
+}
+
+// parseJSONIPBody extracts the "ip" field from JSON endpoints such as
+// https://api.ipify.org?format=json.
+func parseJSONIPBody(body []byte) string {
+	trimmed := strings.TrimSpace(string(body))
+	if !strings.HasPrefix(trimmed, "{") {
+		return ""
+	}
+	var payload struct {
+		IP string `json:"ip"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.IP)
 }
 
 func classifyOutboundTestHTTP(code int) (string, string) {

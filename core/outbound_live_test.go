@@ -13,6 +13,13 @@ func TestParseCloudflareTraceExitIP(t *testing.T) {
 	assert.Equal(t, "", parseCloudflareTraceExitIP([]byte("fl=1\nh=x\n")))
 }
 
+func TestParseJSONIPBody(t *testing.T) {
+	assert.Equal(t, "203.0.113.7", parseJSONIPBody([]byte(`{"ip":"203.0.113.7"}`)))
+	assert.Equal(t, "", parseJSONIPBody([]byte("")))
+	assert.Equal(t, "", parseJSONIPBody([]byte("ok")))
+	assert.Equal(t, "", parseJSONIPBody([]byte(`{"other":1}`)))
+}
+
 func TestClassifyOutboundTestHTTP(t *testing.T) {
 	cases := []struct {
 		code   int
