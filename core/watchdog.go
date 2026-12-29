@@ -38,8 +38,12 @@ func (r *linkReader) Read(b []byte) (int, error) {
 		}
 		r.leftover = mb
 	}
+	// SplitBytes consumes only len(b) bytes and keeps the remainder of the
+	// first buffer in r.leftover. Using SplitFirstBytes here dropped bytes
+	// beyond len(b) (e.g. the rest of a TLS record after a 5-byte header read),
+	// which broke HTTPS over every outbound using DialOutbound.
 	var n int
-	r.leftover, n = buf.SplitFirstBytes(r.leftover, b)
+	r.leftover, n = buf.SplitBytes(r.leftover, b)
 	return n, nil
 }
 
