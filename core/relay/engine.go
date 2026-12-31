@@ -63,6 +63,15 @@ type Config struct {
 	KCPDataShards       int
 	KCPParityShards     int
 	KCPMTU              int
+	KCPProfile          string
+	KCPDatagram         bool
+	KCPFECDisabled      bool
+	KCPIntervalMs       int
+	KCPResend           int
+	KCPNoDelay          int
+	KCPNoCongestion     int
+	KCPSndWnd           int
+	KCPRcvWnd           int
 	L3LocalIP           string
 	L3PeerIP            string
 	L3Iface             string
@@ -112,52 +121,56 @@ type udpForwarderEntry struct {
 }
 
 type Engine struct {
-	cfg              Config
-	Stats            *telemetry.Stats
-	ctx              context.Context
-	cancel           context.CancelFunc
-	wg               sync.WaitGroup
-	mu               sync.Mutex
-	poolMu           sync.RWMutex
-	carrierLn        net.Listener
-	quicLn           *quic.Listener
-	quicUDPConn      *net.UDPConn
-	udpCarrierLn     *transport.UDPCarrierListener
-	activeQuicShards [carrierShardCount]*quic.Conn
-	quicShardMu      [carrierShardCount]sync.Mutex
-	quicShardRR      atomic.Uint64
-	activeMuxShards  [carrierShardCount]*transport.MuxSession
-	muxShardMu       [carrierShardCount]sync.Mutex
-	muxShardRR       atomic.Uint64
-	acceptedMuxSess  sync.Map // *transport.MuxSession -> struct{}{}
-	acceptedQuicConn sync.Map // *quic.Conn -> struct{}{}
-	tcpForwarderMap  sync.Map // string (ip:port) -> net.Listener
-	sharedFallbackMu sync.Mutex
-	sharedFallbacks  map[int]string // listenPort -> listenKey
-	sharedDownPort   int
-	udpForwarderMap  sync.Map // string (ip:port) -> *udpForwarderEntry
-	l3TunDev         *transport.L3TUNDevice
-	l3RawConn        net.PacketConn
-	l3PeerAddr       atomic.Pointer[net.UDPAddr]
-	tcpListeners     []net.Listener
-	udpListeners     []*net.UDPConn
-	hdMatcher        *transport.HalfDuplexMatcher
-	stripeAsm        *transport.StripeAssembler
-	tlsServerCfg     *tls.Config
-	idlePoolMu       sync.Mutex
-	idlePool         []pooledStream
-	idlePoolMax      int
-	idlePoolAvailCh  chan struct{}
-	replenishCh      chan struct{}
-	idleWaiters      atomic.Int64
-	idleStreams      sync.Map // Tracks net.Conn -> struct{}{} currently waiting for routing header on Exit
-	activeStreams    sync.Map
-	alive            atomic.Bool
-	lastDialLog      atomic.Int64
-	carrierFwd       atomic.Int64
-	l3DuplexGen      atomic.Uint64
-	forwarderRules   atomic.Pointer[[]routing.ForwarderRule]
-	logger           *log.Entry
+	cfg               Config
+	Stats             *telemetry.Stats
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
+	mu                sync.Mutex
+	poolMu            sync.RWMutex
+	carrierLn         net.Listener
+	quicLn            *quic.Listener
+	quicUDPConn       *net.UDPConn
+	udpCarrierLn      *transport.UDPCarrierListener
+	activeQuicShards  [carrierShardCount]*quic.Conn
+	quicShardMu       [carrierShardCount]sync.Mutex
+	quicShardRR       atomic.Uint64
+	activeMuxShards   [carrierShardCount]*transport.MuxSession
+	muxShardMu        [carrierShardCount]sync.Mutex
+	muxShardRR        atomic.Uint64
+	acceptedMuxSess   sync.Map // *transport.MuxSession -> struct{}{}
+	acceptedQuicConn  sync.Map // *quic.Conn -> struct{}{}
+	tcpForwarderMap   sync.Map // string (ip:port) -> net.Listener
+	sharedFallbackMu  sync.Mutex
+	sharedFallbacks   map[int]string // listenPort -> listenKey
+	sharedDownPort    int
+	udpForwarderMap   sync.Map // string (ip:port) -> *udpForwarderEntry
+	l3TunDev          *transport.L3TUNDevice
+	l3RawConn         net.PacketConn
+	l3PeerAddr        atomic.Pointer[net.UDPAddr]
+	tcpListeners      []net.Listener
+	udpListeners      []*net.UDPConn
+	hdMatcher         *transport.HalfDuplexMatcher
+	stripeAsm         *transport.StripeAssembler
+	tlsServerCfg      *tls.Config
+	idlePoolMu        sync.Mutex
+	idlePool          []pooledStream
+	idlePoolMax       int
+	idlePoolAvailCh   chan struct{}
+	replenishCh       chan struct{}
+	idleWaiters       atomic.Int64
+	idleStreams       sync.Map // Tracks net.Conn -> struct{}{} currently waiting for routing header on Exit
+	activeStreams     sync.Map
+	alive             atomic.Bool
+	lastDialLog       atomic.Int64
+	carrierFwd        atomic.Int64
+	l3DuplexGen       atomic.Uint64
+	forwarderRules    atomic.Pointer[[]routing.ForwarderRule]
+	kcpDatagram       *transport.KCPDatagramChannel
+	kcpUDPEntryFlows  sync.Map
+	kcpUDPClientFlows sync.Map
+	kcpUDPExitFlows   sync.Map
+	logger            *log.Entry
 }
 
 // NewEngine initializes a new Relay Engine instance.
@@ -620,6 +633,7 @@ func (e *Engine) Close() error {
 		e.tcpForwarderMap.Delete(key)
 		return true
 	})
+	e.cleanupKCPDatagram()
 	e.udpForwarderMap.Range(func(key, val any) bool {
 		if entry, ok := val.(*udpForwarderEntry); ok && entry != nil {
 			if entry.cancel != nil {
@@ -692,6 +706,9 @@ func (e *Engine) startEntry() error {
 		if e.cfg.ExitServerIP == "" && len(e.cfg.ExitServerIPs) == 0 && !e.cfg.PoolManaged {
 			return fmt.Errorf("direct relay engine on entry requires ExitServerIP or ExitServerIPs")
 		}
+		if err := e.startKCPDatagramDialer(); err != nil {
+			return err
+		}
 		e.wg.Add(1)
 		go e.exitPoolLoop()
 		e.triggerReplenish()
@@ -760,23 +777,63 @@ func (e *Engine) isMuxTransport() bool {
 	return transport.GetTransportSpec(e.cfg.Transport).IsMux
 }
 
+func (e *Engine) muxProfile() string {
+	if e.cfg.Transport == "kcp" {
+		return e.cfg.KCPProfile
+	}
+	return ""
+}
+
 func (e *Engine) kcpSettings() transport.KCPSettings {
 	useFEC := e.cfg.Transport == "kcp"
 	s := transport.DefaultKCPSettings(useFEC)
-	switch strings.ToLower(e.cfg.Preset) {
-	case "balance":
-		s.SndWnd = 256
-		s.RcvWnd = 256
-	case "aggressive":
-		s.SndWnd = 2048
-		s.RcvWnd = 2048
+	if strings.EqualFold(strings.TrimSpace(e.cfg.KCPProfile), transport.KCPProfileGaming) {
+		s = transport.GamingKCPSettings()
+	} else {
+		switch strings.ToLower(e.cfg.Preset) {
+		case "balance":
+			s.SndWnd = 256
+			s.RcvWnd = 256
+		case "aggressive":
+			s.SndWnd = 2048
+			s.RcvWnd = 2048
+		}
 	}
-	if e.cfg.KCPDataShards > 0 && e.cfg.KCPParityShards > 0 {
+	if e.cfg.KCPDataShards < 0 || e.cfg.KCPParityShards < 0 {
+		s.DataShards = 0
+		s.ParityShards = 0
+	} else if e.cfg.KCPDataShards > 0 && e.cfg.KCPParityShards > 0 {
 		s.DataShards = e.cfg.KCPDataShards
 		s.ParityShards = e.cfg.KCPParityShards
 	}
+	if e.cfg.KCPFECDisabled {
+		s.DataShards = 0
+		s.ParityShards = 0
+	}
 	if e.cfg.KCPMTU >= 576 && e.cfg.KCPMTU <= 1450 {
 		s.MTU = e.cfg.KCPMTU
+	}
+	if e.cfg.KCPIntervalMs >= 1 && e.cfg.KCPIntervalMs <= 1000 {
+		s.Interval = e.cfg.KCPIntervalMs
+	}
+	if e.cfg.KCPResend > 0 && e.cfg.KCPResend <= 10 {
+		s.Resend = e.cfg.KCPResend
+	}
+	if e.cfg.KCPNoDelay == 1 {
+		s.NoDelay = 1
+	} else if e.cfg.KCPNoDelay < 0 {
+		s.NoDelay = 0
+	}
+	if e.cfg.KCPNoCongestion == 1 {
+		s.NoCongestion = 1
+	} else if e.cfg.KCPNoCongestion < 0 {
+		s.NoCongestion = 0
+	}
+	if e.cfg.KCPSndWnd >= 16 && e.cfg.KCPSndWnd <= 65535 {
+		s.SndWnd = e.cfg.KCPSndWnd
+	}
+	if e.cfg.KCPRcvWnd >= 16 && e.cfg.KCPRcvWnd <= 65535 {
+		s.RcvWnd = e.cfg.KCPRcvWnd
 	}
 	return s
 }
@@ -1113,6 +1170,26 @@ func (e *Engine) startCarrierListener(listenIP string) error {
 		var uConn *net.UDPConn
 		var err error
 		kcpCfg := e.kcpSettings()
+		if e.cfg.Transport == "kcp" && e.kcpDatagramEnabled() {
+			uLnDg, dgSide, dgErr := transport.ListenKCPDatagramCarrier(carrierAddr, e.cfg.Password, kcpCfg)
+			if dgErr != nil {
+				return fmt.Errorf("listen kcp datagram carrier on %s: %w", carrierAddr, dgErr)
+			}
+			e.mu.Lock()
+			e.udpCarrierLn = uLnDg
+			e.mu.Unlock()
+			if chErr := e.startKCPDatagramListener(dgSide); chErr != nil {
+				_ = uLnDg.Close()
+				return fmt.Errorf("init kcp datagram fast path: %w", chErr)
+			}
+			e.logger.WithFields(log.Fields{
+				"carrierPort": e.cfg.CarrierPort,
+				"transport":   e.cfg.Transport,
+			}).Info("[Relay] KCP carrier listener started successfully")
+			e.wg.Add(1)
+			go e.packetCarrierAcceptLoop(uLnDg)
+			return nil
+		}
 		switch e.cfg.Transport {
 		case "xdi", "l3-xdi":
 			uLn, uConn, err = transport.ListenXDICarrier(carrierAddr, e.cfg.Password, e.cfg.CarrierPort, kcpCfg)
@@ -1413,7 +1490,7 @@ func (e *Engine) runL3StreamDuplex(conn net.Conn) {
 
 func (e *Engine) serveMuxSession(rawConn net.Conn) {
 	e.bindL3TUNDuplex(rawConn)
-	muxSess := transport.NewMuxSession(rawConn, false)
+	muxSess := transport.NewMuxSessionWithConfig(rawConn, false, transport.SmuxConfigForProfile(e.muxProfile()))
 	e.acceptedMuxSess.Store(muxSess, struct{}{})
 	defer func() {
 		e.acceptedMuxSess.Delete(muxSess)
@@ -2066,6 +2143,11 @@ func (e *Engine) startUDPForwarderListener(listenIP string, listenPort, targetPo
 		cancel: fwdCancel,
 	})
 
+	if e.cfg.Transport == "kcp" && e.kcpDatagramEnabled() && e.getKCPDatagram() != nil && (rule == nil || rule.FlowMode == "" || rule.FlowMode == "bidirectional") {
+		e.startKCPUDPForwarder(fwdCtx, udpConn, listenIP, listenPort, targetPort, rule)
+		return nil
+	}
+
 	if e.isL3DirectTUNMode() && e.l3TunDev != nil {
 		tunLocalIP := strings.Split(e.l3TunDev.LocalIP(), "/")[0]
 		tunPeerIP := e.l3TunDev.PeerIP()
@@ -2233,6 +2315,9 @@ func (e *Engine) startExit() error {
 		return fmt.Errorf("exit relay engine requires EntryServerIP or EntryServerIPs")
 	}
 
+	if err := e.startKCPDatagramDialer(); err != nil {
+		return err
+	}
 	e.wg.Add(1)
 	go e.exitPoolLoop()
 	e.triggerReplenish()
@@ -2471,7 +2556,7 @@ func (e *Engine) dialMuxCarrier() (net.Conn, error) {
 			return nil, err
 		}
 		e.bindL3TUNDuplex(baseConn)
-		newSess := transport.NewMuxSession(baseConn, true)
+		newSess := transport.NewMuxSessionWithConfig(baseConn, true, transport.SmuxConfigForProfile(e.muxProfile()))
 		e.activeMuxShards[idx] = newSess
 		muxSess = newSess
 	}
@@ -2487,7 +2572,7 @@ func (e *Engine) dialMuxCarrier() (net.Conn, error) {
 			return nil, bErr
 		}
 		e.bindL3TUNDuplex(baseConn)
-		retrySess := transport.NewMuxSession(baseConn, true)
+		retrySess := transport.NewMuxSessionWithConfig(baseConn, true, transport.SmuxConfigForProfile(e.muxProfile()))
 		e.activeMuxShards[idx] = retrySess
 		return retrySess.OpenStream()
 	}

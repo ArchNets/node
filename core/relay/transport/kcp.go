@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,14 +20,6 @@ import (
 var (
 	kcpKeyCache sync.Map // password -> []byte (32-byte AES key)
 )
-
-func init() {
-	// Consolidate KCP session flush timers onto a single timer heap instead of
-	// runtime.NumCPU() goroutines (from BackPack kcpsched.go), reducing idle
-	// wake-ups across CPU cores by 50% without impacting link throughput.
-	kcp.SystemTimedSched.Close()
-	kcp.SystemTimedSched = kcp.NewTimedSched(1)
-}
 
 const kcpHandshakeMagic = "ARKH"
 const kcpHandshakeAck = 0x5A
@@ -43,6 +36,8 @@ type KCPSettings struct {
 	DataShards   int
 	ParityShards int
 }
+
+const KCPProfileGaming = "gaming"
 
 func DefaultKCPSettings(useFEC bool) KCPSettings {
 	dataShards := 0
@@ -64,6 +59,34 @@ func DefaultKCPSettings(useFEC bool) KCPSettings {
 		DataShards:   dataShards,
 		ParityShards: parityShards,
 	}
+}
+
+// GamingKCPSettings is the low-latency KCP profile tuned for game/voice
+// forwarders: full 1350 MTU, 10 ms flush interval, 4096-packet windows, and
+// FEC off by default. Block FEC needs dataShards packets to encode parity,
+// which adds tail latency to sparse game flows; explicit kcp_datashards/
+// kcp_parityshards (e.g. 10/2) can re-enable FEC for continuous lossy links.
+func GamingKCPSettings() KCPSettings {
+	return KCPSettings{
+		MTU:          1350,
+		Interval:     10,
+		Resend:       2,
+		NoDelay:      1,
+		NoCongestion: 1,
+		SndWnd:       4096,
+		RcvWnd:       4096,
+		DataShards:   0,
+		ParityShards: 0,
+	}
+}
+
+// KCPSettingsForProfile resolves a named KCP profile, falling back to the
+// transport default when the profile is empty or unknown.
+func KCPSettingsForProfile(profile string, useFEC bool) KCPSettings {
+	if strings.EqualFold(strings.TrimSpace(profile), KCPProfileGaming) {
+		return GamingKCPSettings()
+	}
+	return DefaultKCPSettings(useFEC)
 }
 
 // kcpCrypt derives and caches an AES-128 block cipher from the tunnel password.
@@ -91,6 +114,13 @@ func ApplyKCPSettings(session *kcp.UDPSession, s KCPSettings) {
 	_ = session.SetWriteBuffer(8 * 1024 * 1024)
 }
 
+const kcpHandshakeTimeout = 10 * time.Second
+
+type kcpAcceptResult struct {
+	conn net.Conn
+	err  error
+}
+
 // UDPCarrierListener wraps a KCP listener for UDP, raw PCK (TCP), or raw XDI (ICMP).
 type UDPCarrierListener struct {
 	ln       *kcp.Listener
@@ -98,51 +128,109 @@ type UDPCarrierListener struct {
 	password string
 	settings KCPSettings
 	closed   atomic.Bool
+	acceptCh chan kcpAcceptResult
+	stopCh   chan struct{}
+	pumpOnce sync.Once
+	stopOnce sync.Once
+}
+
+func newUDPCarrierListener(ln *kcp.Listener, pconn io.Closer, password string, settings KCPSettings) *UDPCarrierListener {
+	return &UDPCarrierListener{
+		ln:       ln,
+		pconn:    pconn,
+		password: password,
+		settings: settings,
+		acceptCh: make(chan kcpAcceptResult, 64),
+		stopCh:   make(chan struct{}),
+	}
+}
+
+func (l *UDPCarrierListener) startPump() {
+	l.pumpOnce.Do(func() { go l.acceptPump() })
+}
+
+// acceptPump accepts KCP sessions continuously and authenticates each session
+// concurrently, so a lost/stalled handshake token never blocks other dialers.
+func (l *UDPCarrierListener) acceptPump() {
+	for {
+		sess, err := l.ln.AcceptKCP()
+		if err != nil {
+			if l.closed.Load() {
+				return
+			}
+			select {
+			case l.acceptCh <- kcpAcceptResult{err: err}:
+			case <-l.stopCh:
+			}
+			return
+		}
+		go l.authenticateSession(sess)
+	}
+}
+
+func (l *UDPCarrierListener) authenticateSession(sess *kcp.UDPSession) {
+	ApplyKCPSettings(sess, l.settings)
+	_ = sess.SetReadDeadline(time.Now().Add(kcpHandshakeTimeout))
+	var token [32]byte
+	if _, err := io.ReadFull(sess, token[:]); err != nil {
+		_ = sess.Close()
+		return
+	}
+	if key, kErr := DeriveRealityKey(l.password, "archnet-kcp-auth"); kErr != nil || !VerifyRealityToken(key, token[:], kcpHandshakeMagic) {
+		_ = sess.Close()
+		return
+	}
+	_ = sess.SetWriteDeadline(time.Now().Add(kcpHandshakeTimeout))
+	if _, err := sess.Write([]byte{kcpHandshakeAck}); err != nil {
+		_ = sess.Close()
+		return
+	}
+	_ = sess.SetDeadline(time.Time{})
+	conn := IdleAwareKCP(sess, l.settings)
+	select {
+	case l.acceptCh <- kcpAcceptResult{conn: conn}:
+	case <-l.stopCh:
+		_ = conn.Close()
+	}
 }
 
 func (l *UDPCarrierListener) Accept(ctx context.Context) (net.Conn, error) {
+	l.startPump()
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-l.stopCh:
+			return nil, net.ErrClosed
+		case res := <-l.acceptCh:
+			if res.err != nil {
+				return nil, res.err
+			}
+			return res.conn, nil
 		}
-		sess, err := l.ln.AcceptKCP()
-		if err != nil {
-			return nil, err
-		}
-		ApplyKCPSettings(sess, l.settings)
-
-		// Verify 32-byte token announcement from dialer
-		_ = sess.SetReadDeadline(time.Now().Add(5 * time.Second))
-		var token [32]byte
-		if _, err := io.ReadFull(sess, token[:]); err != nil {
-			_ = sess.Close()
-			continue
-		}
-		if key, kErr := DeriveRealityKey(l.password, "archnet-kcp-auth"); kErr != nil || !VerifyRealityToken(key, token[:], kcpHandshakeMagic) {
-			_ = sess.Close()
-			continue
-		}
-		_ = sess.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if _, err := sess.Write([]byte{kcpHandshakeAck}); err != nil {
-			_ = sess.Close()
-			continue
-		}
-		_ = sess.SetDeadline(time.Time{})
-
-		return IdleAwareKCP(sess, l.settings), nil
 	}
 }
 
 func (l *UDPCarrierListener) Close() error {
 	if l.closed.CompareAndSwap(false, true) {
 		var err error
+		l.stopOnce.Do(func() { close(l.stopCh) })
 		if l.ln != nil {
 			err = l.ln.Close()
 		}
 		if l.pconn != nil {
 			_ = l.pconn.Close()
 		}
-		return err
+		for {
+			select {
+			case res := <-l.acceptCh:
+				if res.conn != nil {
+					_ = res.conn.Close()
+				}
+			default:
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -164,12 +252,7 @@ func newPacketCarrierListenerWithSettings(pconn net.PacketConn, password string,
 		return nil
 	}
 	_ = ln.SetDSCP(46)
-	return &UDPCarrierListener{
-		ln:       ln,
-		pconn:    pconn,
-		password: password,
-		settings: settings,
-	}
+	return newUDPCarrierListener(ln, pconn, password, settings)
 }
 
 // ListenUDPCarrier starts a high-performance UDP listener with KCP + Reed-Solomon FEC.
@@ -190,11 +273,7 @@ func ListenUDPCarrierWithSettings(addr, password string, settings KCPSettings) (
 	_ = ln.SetReadBuffer(8 * 1024 * 1024)
 	_ = ln.SetWriteBuffer(8 * 1024 * 1024)
 	_ = ln.SetDSCP(46)
-	return &UDPCarrierListener{
-		ln:       ln,
-		password: password,
-		settings: settings,
-	}, nil, nil
+	return newUDPCarrierListener(ln, nil, password, settings), nil, nil
 }
 
 func handshakeKCPSession(sess *kcp.UDPSession, password string) error {
@@ -206,7 +285,7 @@ func handshakeKCPSession(sess *kcp.UDPSession, password string) error {
 	if err != nil {
 		return err
 	}
-	_ = sess.SetDeadline(time.Now().Add(4 * time.Second))
+	_ = sess.SetDeadline(time.Now().Add(kcpHandshakeTimeout))
 	if _, err := sess.Write(token[:]); err != nil {
 		return err
 	}

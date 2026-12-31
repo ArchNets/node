@@ -32,9 +32,10 @@ type ForwarderRule struct {
 	TargetPort       int     `json:"target_port"`
 	PortRange        string  `json:"port_range,omitempty"`
 	GamingMode       bool    `json:"gaming_mode,omitempty"`
+	Duplicate        int     `json:"duplicate,omitempty"`
 	FlowMode         string  `json:"flow_mode,omitempty"`          // "bidirectional" (default), "upload_only", "download_only"
 	ReverseRatio     float64 `json:"reverse_ratio,omitempty"`      // reverse/allowed ratio (default: 0.04)
-	ReverseBurstKB   int     `json:"reverse_burst_kb,omitempty"`    // burst budget in KB (default: 64)
+	ReverseBurstKB   int     `json:"reverse_burst_kb,omitempty"`   // burst budget in KB (default: 64)
 	Strict           bool    `json:"strict,omitempty"`             // disconnect instead of throttle when over budget
 	ThrottleStallSec int     `json:"throttle_stall_sec,omitempty"` // stall timeout before closing (default: 20s)
 }

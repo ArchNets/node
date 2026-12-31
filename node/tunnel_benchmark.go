@@ -435,6 +435,27 @@ func applySandboxRelayOverrides(cfg *relay.Config, rc *panel.RelayTunnelConfig) 
 	if rc.KCPMTU > 0 {
 		cfg.KCPMTU = rc.KCPMTU
 	}
+	cfg.KCPProfile = rc.KCPProfile
+	cfg.KCPDatagram = rc.KCPDatagram
+	cfg.KCPFECDisabled = rc.KCPFECDisabled
+	if rc.KCPIntervalMs > 0 {
+		cfg.KCPIntervalMs = rc.KCPIntervalMs
+	}
+	if rc.KCPResend > 0 {
+		cfg.KCPResend = rc.KCPResend
+	}
+	if rc.KCPNoDelay != 0 {
+		cfg.KCPNoDelay = rc.KCPNoDelay
+	}
+	if rc.KCPNoCongestion != 0 {
+		cfg.KCPNoCongestion = rc.KCPNoCongestion
+	}
+	if rc.KCPSndWnd > 0 {
+		cfg.KCPSndWnd = rc.KCPSndWnd
+	}
+	if rc.KCPRcvWnd > 0 {
+		cfg.KCPRcvWnd = rc.KCPRcvWnd
+	}
 	if rc.L3MTU > 0 {
 		cfg.L3MTU = rc.L3MTU
 	}

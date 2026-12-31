@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/xtaci/smux"
@@ -114,9 +115,33 @@ func DefaultSmuxConfig() *smux.Config {
 	return cfg
 }
 
+// SmuxConfigForProfile resolves a mux profile. The gaming profile uses an
+// 8 MiB per-stream window (16 MiB session receive budget; buffers are allocated
+// lazily, not reserved up front), 64 KiB smux frames, and 2s/8s keepalive so a
+// dead Exit process is detected quickly while KCP's reliable retransmission
+// still survives transient loss/jitter.
+func SmuxConfigForProfile(profile string) *smux.Config {
+	cfg := DefaultSmuxConfig()
+	if strings.EqualFold(strings.TrimSpace(profile), "gaming") {
+		cfg.KeepAliveInterval = 2 * time.Second
+		cfg.KeepAliveTimeout = 8 * time.Second
+		cfg.MaxFrameSize = 65535
+		cfg.MaxReceiveBuffer = 16 * 1024 * 1024
+		cfg.MaxStreamBuffer = 8 * 1024 * 1024
+	}
+	return cfg
+}
+
 // NewMuxSession wraps an authenticated carrier connection into a multiplexed session.
 func NewMuxSession(conn net.Conn, isClient bool) *MuxSession {
-	cfg := DefaultSmuxConfig()
+	return NewMuxSessionWithConfig(conn, isClient, DefaultSmuxConfig())
+}
+
+// NewMuxSessionWithConfig wraps a carrier connection with an explicit smux config.
+func NewMuxSessionWithConfig(conn net.Conn, isClient bool, cfg *smux.Config) *MuxSession {
+	if cfg == nil {
+		cfg = DefaultSmuxConfig()
+	}
 	var sess *smux.Session
 	var err error
 	if isClient {

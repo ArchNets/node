@@ -149,6 +149,7 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 	var forwarderRules []routing.ForwarderRule
 	for _, f := range t.Forwarders {
 		gaming := false
+		duplicate := 0
 		flowMode := "bidirectional"
 		reverseRatio := routing.DefaultReverseRatio
 		reverseBurstKB := routing.DefaultReverseBurstKB
@@ -158,6 +159,7 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		if f.Config != "" {
 			var fwdCfg struct {
 				Gaming           bool    `json:"gaming"`
+				Duplicate        int     `json:"duplicate"`
 				FlowMode         string  `json:"flow_mode"`
 				ReverseRatio     float64 `json:"reverse_ratio"`
 				ReverseBurstKB   int     `json:"reverse_burst_kb"`
@@ -166,6 +168,7 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 			}
 			if json.Unmarshal([]byte(f.Config), &fwdCfg) == nil {
 				gaming = fwdCfg.Gaming
+				duplicate = fwdCfg.Duplicate
 				if fwdCfg.FlowMode != "" {
 					flowMode = fwdCfg.FlowMode
 				}
@@ -190,6 +193,7 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 			TargetPort:       f.TargetPort,
 			PortRange:        f.PortRange,
 			GamingMode:       gaming,
+			Duplicate:        duplicate,
 			FlowMode:         flowMode,
 			ReverseRatio:     reverseRatio,
 			ReverseBurstKB:   reverseBurstKB,
@@ -333,6 +337,9 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 	var edgeIP, wsPath string
 	var simpleAuth bool
 	var kcpDataShards, kcpParityShards, kcpMTU int
+	var kcpProfile string
+	var kcpDatagram, kcpFECDisabled bool
+	var kcpIntervalMs, kcpResend, kcpNoDelay, kcpNoCongestion, kcpSndWnd, kcpRcvWnd int
 	var l3LocalIP, l3PeerIP, l3Iface string
 	var l3MTU, l3PrivatePort int
 	var spoofSrcIP, spoofProfile string
@@ -356,6 +363,15 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		kcpDataShards = rc.KCPDataShards
 		kcpParityShards = rc.KCPParityShards
 		kcpMTU = rc.KCPMTU
+		kcpProfile = rc.KCPProfile
+		kcpDatagram = rc.KCPDatagram
+		kcpFECDisabled = rc.KCPFECDisabled
+		kcpIntervalMs = rc.KCPIntervalMs
+		kcpResend = rc.KCPResend
+		kcpNoDelay = rc.KCPNoDelay
+		kcpNoCongestion = rc.KCPNoCongestion
+		kcpSndWnd = rc.KCPSndWnd
+		kcpRcvWnd = rc.KCPRcvWnd
 		l3LocalIP = rc.L3LocalIP
 		l3PeerIP = rc.L3PeerIP
 		l3Iface = rc.L3Iface
@@ -417,6 +433,15 @@ func (d *RelayDriver) Start(t panel.TunnelInfo) error {
 		KCPDataShards:       kcpDataShards,
 		KCPParityShards:     kcpParityShards,
 		KCPMTU:              kcpMTU,
+		KCPProfile:          kcpProfile,
+		KCPDatagram:         kcpDatagram,
+		KCPFECDisabled:      kcpFECDisabled,
+		KCPIntervalMs:       kcpIntervalMs,
+		KCPResend:           kcpResend,
+		KCPNoDelay:          kcpNoDelay,
+		KCPNoCongestion:     kcpNoCongestion,
+		KCPSndWnd:           kcpSndWnd,
+		KCPRcvWnd:           kcpRcvWnd,
 		L3LocalIP:           l3LocalIP,
 		L3PeerIP:            l3PeerIP,
 		L3Iface:             l3Iface,
@@ -588,6 +613,15 @@ func (d *RelayDriver) startExtraEntryWorker(t panel.TunnelInfo, primary *relay.E
 		wc.KCPDataShards = rc.KCPDataShards
 		wc.KCPParityShards = rc.KCPParityShards
 		wc.KCPMTU = rc.KCPMTU
+		wc.KCPProfile = rc.KCPProfile
+		wc.KCPDatagram = rc.KCPDatagram
+		wc.KCPFECDisabled = rc.KCPFECDisabled
+		wc.KCPIntervalMs = rc.KCPIntervalMs
+		wc.KCPResend = rc.KCPResend
+		wc.KCPNoDelay = rc.KCPNoDelay
+		wc.KCPNoCongestion = rc.KCPNoCongestion
+		wc.KCPSndWnd = rc.KCPSndWnd
+		wc.KCPRcvWnd = rc.KCPRcvWnd
 		wc.L3LocalIP = rc.L3LocalIP
 		wc.L3PeerIP = rc.L3PeerIP
 		wc.L3Iface = rc.L3Iface
@@ -660,6 +694,7 @@ func forwardersEqual(a, b []routing.ForwarderRule) bool {
 			a[i].TargetPort != b[i].TargetPort ||
 			a[i].PortRange != b[i].PortRange ||
 			a[i].GamingMode != b[i].GamingMode ||
+			a[i].Duplicate != b[i].Duplicate ||
 			a[i].FlowMode != b[i].FlowMode ||
 			a[i].ReverseRatio != b[i].ReverseRatio ||
 			a[i].ReverseBurstKB != b[i].ReverseBurstKB ||
@@ -744,6 +779,15 @@ func carrierSettingsEqual(a, b relay.Config) bool {
 		a.KCPDataShards == b.KCPDataShards &&
 		a.KCPParityShards == b.KCPParityShards &&
 		a.KCPMTU == b.KCPMTU &&
+		a.KCPProfile == b.KCPProfile &&
+		a.KCPDatagram == b.KCPDatagram &&
+		a.KCPFECDisabled == b.KCPFECDisabled &&
+		a.KCPIntervalMs == b.KCPIntervalMs &&
+		a.KCPResend == b.KCPResend &&
+		a.KCPNoDelay == b.KCPNoDelay &&
+		a.KCPNoCongestion == b.KCPNoCongestion &&
+		a.KCPSndWnd == b.KCPSndWnd &&
+		a.KCPRcvWnd == b.KCPRcvWnd &&
 		a.L3LocalIP == b.L3LocalIP &&
 		a.L3PeerIP == b.L3PeerIP &&
 		a.L3Iface == b.L3Iface &&

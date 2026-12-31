@@ -78,6 +78,15 @@ type RelayTunnelConfig struct {
 	KCPDataShards    int      `json:"kcp_datashards,omitempty"`
 	KCPParityShards  int      `json:"kcp_parityshards,omitempty"`
 	KCPMTU           int      `json:"kcp_mtu,omitempty"`
+	KCPProfile       string   `json:"kcp_profile,omitempty"`
+	KCPDatagram      bool     `json:"kcp_datagram,omitempty"`
+	KCPFECDisabled   bool     `json:"kcp_fec_disabled,omitempty"`
+	KCPIntervalMs    int      `json:"kcp_interval_ms,omitempty"`
+	KCPResend        int      `json:"kcp_resend,omitempty"`
+	KCPNoDelay       int      `json:"kcp_nodelay,omitempty"`
+	KCPNoCongestion  int      `json:"kcp_nocongestion,omitempty"`
+	KCPSndWnd        int      `json:"kcp_sndwnd,omitempty"`
+	KCPRcvWnd        int      `json:"kcp_rcvwnd,omitempty"`
 	L3LocalIP        string   `json:"l3_local_ip,omitempty"`
 	L3PeerIP         string   `json:"l3_peer_ip,omitempty"`
 	L3Iface          string   `json:"l3_iface,omitempty"`
