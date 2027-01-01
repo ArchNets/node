@@ -335,10 +335,9 @@ func (c *TunnelController) configMonitor() error {
 				c.handleExitScanCommand(t)
 			}
 		} else {
-			// No scan command -> ensure echo servers are stopped (for exit nodes)
-			if t.Role == "exit" && !c.isScanRunning(t.Id) {
-				c.stopEchoServers(t.Id)
-			}
+			// No scan command: cancel any still-running scan/sandbox for this
+			// tunnel so a cleared/cancelled scan cannot block config reloads.
+			c.cancelInactiveScan(t.Id)
 		}
 
 		if c.isScanRunning(t.Id) {

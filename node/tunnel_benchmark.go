@@ -1446,6 +1446,21 @@ func (c *TunnelController) stopEchoServersIfMatch(tunnelId int, expected *exitSa
 	state.mu.Unlock()
 }
 
+// cancelInactiveScan cancels entry scans and exit sandbox engines when the
+// panel has cleared/cancelled scan_command for a tunnel. Without this, a
+// fallback exit sandbox can wait up to 600s and block configMonitor from
+// applying tunnel method/transport updates.
+func (c *TunnelController) cancelInactiveScan(tunnelId int) {
+	activeScansMu.Lock()
+	sCtx := activeScans[tunnelId]
+	activeScansMu.Unlock()
+	if sCtx != nil {
+		sCtx.setSignal("cancel")
+		sCtx.cancel()
+	}
+	c.stopEchoServers(tunnelId)
+}
+
 func (c *TunnelController) stopEchoServers(tunnelId int) {
 	exitSandboxMu.Lock()
 	state, exists := exitSandboxes[tunnelId]
