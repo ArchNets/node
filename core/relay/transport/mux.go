@@ -2,6 +2,7 @@ package transport
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -53,9 +54,13 @@ func DialTCPCarrier(dialCtx CarrierDialer, password string) (net.Conn, error) {
 		return nil, err
 	}
 	var ack [1]byte
-	if _, err := io.ReadFull(conn, ack[:]); err != nil || ack[0] != tcpAuthAckByte {
+	if _, err := io.ReadFull(conn, ack[:]); err != nil {
 		_ = conn.Close()
-		return nil, errors.New("tcp carrier authentication rejected")
+		return nil, fmt.Errorf("tcp carrier auth ack failed: %w", err)
+	}
+	if ack[0] != tcpAuthAckByte {
+		_ = conn.Close()
+		return nil, fmt.Errorf("tcp carrier auth ack invalid: got 0x%02x want 0x%02x", ack[0], tcpAuthAckByte)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil

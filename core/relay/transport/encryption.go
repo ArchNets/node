@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -123,9 +124,13 @@ func AuthenticateStreamClient(conn net.Conn, password string) (net.Conn, error) 
 		return nil, err
 	}
 	var ack [1]byte
-	if _, err := io.ReadFull(conn, ack[:]); err != nil || ack[0] != tcpAuthAckByte {
+	if _, err := io.ReadFull(conn, ack[:]); err != nil {
 		_ = conn.Close()
-		return nil, errors.New("stream carrier authentication rejected")
+		return nil, fmt.Errorf("stream carrier auth ack failed: %w", err)
+	}
+	if ack[0] != tcpAuthAckByte {
+		_ = conn.Close()
+		return nil, fmt.Errorf("stream carrier auth ack invalid: got 0x%02x want 0x%02x", ack[0], tcpAuthAckByte)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
@@ -140,9 +145,13 @@ func AuthenticateStreamServer(conn net.Conn, password string) (net.Conn, error) 
 		return nil, err
 	}
 	key, err := DeriveRealityKey(password, "archnet-tcp-pool")
-	if err != nil || !VerifyRealityToken(key, token[:], tcpAuthMagic) {
+	if err != nil {
 		_ = conn.Close()
-		return nil, errors.New("stream carrier authentication failed")
+		return nil, fmt.Errorf("stream carrier auth key derive failed: %w", err)
+	}
+	if !VerifyRealityToken(key, token[:], tcpAuthMagic) {
+		_ = conn.Close()
+		return nil, errors.New("stream carrier auth token invalid or expired")
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if _, err := conn.Write([]byte{tcpAuthAckByte}); err != nil {
