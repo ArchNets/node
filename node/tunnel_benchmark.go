@@ -143,6 +143,23 @@ var (
 		"l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp",
 		"kcp", "pck", "enet", "quic-reverse", "l3-tcp",
 	}
+	// Strict UDP carriers for the UDP-only / UDP-direct / gaming profiles.
+	udpOnlyBenchmarkTransports = []string{
+		"l3-quic", "l3-quic-v1", "l3-udp", "l3-dtls", "l3-enet", "l3-rudp-fec",
+		"l3-dnscrypt", "l3-wg-stealth", "l3-ntp", "l3-openvpn-dco", "l3-srtp",
+		"kcp", "enet", "quic-reverse",
+	}
+	gamingBenchmarkTransports = []string{
+		"l3-quic", "l3-quic-v1", "l3-udp", "l3-dtls", "l3-enet", "l3-rudp-fec",
+		"kcp", "pck", "enet", "quic-reverse",
+	}
+	recommendedReverseTransports = []string{
+		"l3-tcp", "l3-quic", "l3-udp", "l3-quic-v1", "l3-enet", "l3-dtls", "l3-rudp-fec",
+		"kcp", "pck", "l3-pck", "quic-reverse",
+	}
+	recommendedDirectTransports = []string{
+		"l3-tcp", "l3-quic", "l3-udp", "l3-quic-v1", "l3-enet", "l3-dtls", "l3-rudp-fec",
+	}
 	allRouteBenchmarkTransports = []struct {
 		direction string
 		transport string
@@ -317,6 +334,38 @@ func BuildBenchmarkCandidates(cmd *panel.ScanCommand, baseCfg *panel.RelayTunnel
 	case "udp":
 		for i, tr := range udpBenchmarkTransports {
 			candidates = append(candidates, buildTransportCandidate(i+1, "reverse", tr, baseSNI))
+		}
+
+	case "udp_only", "udp-reverse", "reverse_udp":
+		for i, tr := range udpOnlyBenchmarkTransports {
+			candidates = append(candidates, buildTransportCandidate(i+1, "reverse", tr, baseSNI))
+		}
+
+	case "udp_direct", "direct_udp":
+		for i, tr := range udpOnlyBenchmarkTransports {
+			candidates = append(candidates, buildTransportCandidate(i+1, "direct", tr, baseSNI))
+		}
+
+	case "gaming", "gaming_udp", "low_latency":
+		idx := 1
+		for _, tr := range gamingBenchmarkTransports {
+			candidates = append(candidates, buildTransportCandidate(idx, "reverse", tr, baseSNI))
+			idx++
+		}
+		for _, tr := range gamingBenchmarkTransports {
+			candidates = append(candidates, buildTransportCandidate(idx, "direct", tr, baseSNI))
+			idx++
+		}
+
+	case "recommended", "iran", "recommended_iran":
+		idx := 1
+		for _, tr := range recommendedReverseTransports {
+			candidates = append(candidates, buildTransportCandidate(idx, "reverse", tr, baseSNI))
+			idx++
+		}
+		for _, tr := range recommendedDirectTransports {
+			candidates = append(candidates, buildTransportCandidate(idx, "direct", tr, baseSNI))
+			idx++
 		}
 
 	case "matrix":

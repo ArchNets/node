@@ -151,6 +151,43 @@ func TestBuildBenchmarkCandidates(t *testing.T) {
 	}
 }
 
+func TestBenchmarkProfileCandidates(t *testing.T) {
+	for _, mode := range []string{"udp_only", "udp_direct", "gaming", "recommended"} {
+		cands := BuildBenchmarkCandidates(&panel.ScanCommand{ScanMode: mode}, &panel.RelayTunnelConfig{SNI: "cafebazaar.ir"})
+		if len(cands) == 0 {
+			t.Fatalf("mode %s returned no candidates", mode)
+		}
+		for _, c := range cands {
+			switch c.Transport {
+			case "xdi", "l3-xdi", "spoof", "l3-bip", "l3-ipip", "l3-gre", "l3-6to4", "l3-6to4-gre":
+				t.Fatalf("mode %s must not include raw/ICMP transport %s", mode, c.Transport)
+			}
+			if mode == "udp_only" || mode == "udp_direct" {
+				switch c.Transport {
+				case "l3-tcp", "tcp", "tcpmux", "pck":
+					t.Fatalf("mode %s must not include TCP transport %s", mode, c.Transport)
+				}
+				if mode == "udp_direct" && c.Direction != "direct" {
+					t.Fatalf("udp_direct candidate %s has direction %s", c.Transport, c.Direction)
+				}
+			}
+		}
+	}
+	gaming := BuildBenchmarkCandidates(&panel.ScanCommand{ScanMode: "gaming"}, &panel.RelayTunnelConfig{SNI: "cafebazaar.ir"})
+	var hasDirect, hasReverse bool
+	for _, c := range gaming {
+		if c.Direction == "direct" {
+			hasDirect = true
+		}
+		if c.Direction == "reverse" {
+			hasReverse = true
+		}
+	}
+	if !hasDirect || !hasReverse {
+		t.Fatal("gaming profile should test both direct and reverse directions")
+	}
+}
+
 func TestComputeBenchmarkScore(t *testing.T) {
 	// 100 MB/s download (800 Mbps), 50 MB/s upload (400 Mbps), 20ms RTT, 0% loss
 	score := ComputeBenchmarkScore(50*1024*1024, 100*1024*1024, 20, 0)
